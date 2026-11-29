@@ -1,6 +1,7 @@
 import type { ObjectRef } from "./catalog";
 
-export type DatabaseKind = "sqlite" | "postgresql" | "lancedb" | "redis" | "neo4j";
+export type RemoteSqlKind = "mysql" | "mariadb" | "sqlserver";
+export type DatabaseKind = "sqlite" | "postgresql" | "lancedb" | "redis" | "neo4j" | RemoteSqlKind;
 
 export type PostgresSslMode = "disable" | "prefer" | "require" | "verifyFull";
 
@@ -34,6 +35,14 @@ export type ConnectionConfig =
       scheme: Neo4jScheme;
       username: string;
       database: string;
+    }
+  | {
+      kind: RemoteSqlKind;
+      host: string;
+      port: number;
+      database: string;
+      username: string;
+      tls?: { rootCertificate: string | null };
     };
 
 export interface SecretRef {

@@ -8,10 +8,13 @@ use crate::errors::{AppError, AppRuntimeError};
 use crate::result_model::ResultSet;
 
 pub mod lancedb;
+pub(crate) mod mysql;
 pub mod neo4j_connector;
 pub mod postgres;
 pub mod redis_connector;
+pub(crate) mod relational;
 pub mod sqlite;
+pub(crate) mod sqlserver;
 
 pub type AppResult<T> = Result<T, AppRuntimeError>;
 
@@ -32,6 +35,14 @@ pub struct ConnectorRegistry;
 impl ConnectorRegistry {
     pub fn capabilities_for(kind: DatabaseKind) -> ConnectorCapabilities {
         match kind {
+            DatabaseKind::Mysql | DatabaseKind::Mariadb | DatabaseKind::Sqlserver => ConnectorCapabilities {
+                supports_sql: true,
+                supports_write_queries: true,
+                supports_transactions: true,
+                supports_schema_sql: true,
+                supports_indexes: true,
+                ..ConnectorCapabilities::default()
+            },
             DatabaseKind::Sqlite => ConnectorCapabilities {
                 supports_sql: true,
                 supports_write_queries: true,

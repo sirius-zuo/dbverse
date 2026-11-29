@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { extractApiError } from "./api/errors";
 import { closeSqlSession, finishTransaction, tabTransaction, type TransactionAction, type TransactionState } from "./api/session";
 import { appVersion } from "./api/tauri";
+import { usesSqlSession } from "./api/databaseKinds";
 import { listConnections, saveConnection, deleteConnection } from "./api/profiles";
 import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema } from "./api/types";
 import { DbTypePicker } from "./components/DbTypePicker";
@@ -98,7 +99,7 @@ export function App() {
 
   async function closeTab(id: string) {
     const tab = tabs.find((tab) => tab.id === id);
-    const isSqlTab = tab?.type === "workspace" && ["sqlite", "postgresql"].includes(tab.profile.kind);
+    const isSqlTab = tab?.type === "workspace" && usesSqlSession(tab.profile.kind);
     if (!isSqlTab) {
       removeTab(id);
       return;
@@ -152,7 +153,7 @@ export function App() {
       (t) => t.type === "workspace" && t.profile.id === profile.id
     );
     if (existing) { setActiveTabId(existing.id); return; }
-    if (profile.kind === "postgresql" || profile.kind === "redis" || profile.kind === "neo4j") {
+    if (profile.kind !== "sqlite" && profile.kind !== "lancedb") {
       setPendingOpenPg(profile);
       return;
     }
@@ -206,7 +207,7 @@ export function App() {
 
   async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile, sshPassword?: string) {
     const open = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === updatedProfile.id);
-    const openTransaction = open?.type === "workspace" && ["sqlite", "postgresql"].includes(open.profile.kind)
+    const openTransaction = open?.type === "workspace" && usesSqlSession(open.profile.kind)
       ? await tabTransaction(open.id).catch(() => null) : null;
     const updateOpenWorkspace = !openTransaction || openTransaction[1].phase === "idle";
     if (open && updateOpenWorkspace && (sshPassword || (open.type === "workspace" && open.profile.ssh && !updatedProfile.ssh))) {

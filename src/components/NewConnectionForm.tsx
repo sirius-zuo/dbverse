@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ConnectionProfile, DatabaseKind, Neo4jScheme, PostgresSslMode, SshConfig } from "../api/types";
+import { remoteSqlKind } from "../api/databaseKinds";
 
 interface Props {
   kind: DatabaseKind;
@@ -11,28 +12,33 @@ interface Props {
 
 export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }: Props) {
   const initCfg = initialProfile?.config;
+  const additionalSql = remoteSqlKind(kind);
+  const sqlConfig = initCfg && "host" in initCfg && "database" in initCfg && initCfg.kind !== "neo4j"
+    ? initCfg : undefined;
+  const initTls = sqlConfig?.kind !== "postgresql" ? sqlConfig?.tls : undefined;
 
   const [path, setPath] = useState(
     initCfg?.kind === "sqlite" || initCfg?.kind === "lancedb" ? initCfg.path : ""
   );
   const [host, setHost] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.host : "localhost"
+    sqlConfig?.host ?? "localhost"
   );
   const [port, setPort] = useState(
-    initCfg?.kind === "postgresql" ? String(initCfg.port) : "5432"
+    sqlConfig ? String(sqlConfig.port) : kind === "sqlserver" ? "1433" : additionalSql ? "3306" : "5432"
   );
   const [database, setDatabase] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.database : "postgres"
+    sqlConfig?.database ?? (kind === "sqlserver" ? "master" : additionalSql ? "" : "postgres")
   );
   const [username, setUsername] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.username : "postgres"
+    sqlConfig?.username ?? (kind === "sqlserver" ? "sa" : additionalSql ? "root" : "postgres")
   );
   const [sslMode, setSslMode] = useState<PostgresSslMode>(
     initCfg?.kind === "postgresql" ? initCfg.sslMode : "prefer"
   );
   const [tlsRootCertificate, setTlsRootCertificate] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.tlsRootCertificate ?? "" : ""
+    initCfg?.kind === "postgresql" ? initCfg.tlsRootCertificate ?? "" : initTls?.rootCertificate ?? ""
   );
+  const [verifyServer, setVerifyServer] = useState(initialProfile ? !!initTls : true);
   const [pgPassword, setPgPassword] = useState("");
   const [redisHost, setRedisHost] = useState(
     initCfg?.kind === "redis" ? initCfg.host : "127.0.0.1"
@@ -85,26 +91,31 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
       };
     }
     // postgresql
-    if (kind === "postgresql") {
+    if (kind === "postgresql" || additionalSql) {
       if (!host.trim()) { setError("Host is required."); return null; }
-      const portNum = parseInt(port, 10);
-      if (!port.trim() || isNaN(portNum)) { setError("Port must be a number."); return null; }
+      const portNum = Number(port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        setError("Port must be between 1 and 65535.");
+        return null;
+      }
       if (!database.trim()) { setError("Database is required."); return null; }
       if (!username.trim()) { setError("Username is required."); return null; }
+      const connection = {
+        host: host.trim(), port: portNum, database: database.trim(), username: username.trim(),
+      };
       return {
         id: initialProfile?.id ?? crypto.randomUUID(),
         displayName: `${username.trim()}@${host.trim()}/${database.trim()}`,
-        kind: "postgresql",
-        config: {
-          kind: "postgresql",
-          host: host.trim(),
-          port: portNum,
-          database: database.trim(),
-          username: username.trim(),
+        kind,
+        config: kind === "postgresql" ? {
+          kind, ...connection,
           sslMode,
           ...(sslMode === "verifyFull" && tlsRootCertificate.trim()
             ? { tlsRootCertificate: tlsRootCertificate.trim() }
             : {}),
+        } : {
+          kind, ...connection,
+          ...(verifyServer ? { tls: { rootCertificate: tlsRootCertificate.trim() || null } } : {}),
         },
         secretRefs: initialProfile?.secretRefs ?? [],
         lastUsedAt: null,
@@ -178,6 +189,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     if (!profile) return;
     const password =
       kind === "postgresql" ? pgPassword || undefined :
+      additionalSql ? pgPassword :
       kind === "redis" ? redisPassword :
       kind === "neo4j" ? neo4jPassword :
       undefined;
@@ -230,7 +242,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
         </label>
       )}
 
-      {kind === "postgresql" && (
+      {(kind === "postgresql" || additionalSql) && (
         <>
           <label className="field-label">
             Host
@@ -258,7 +270,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
               placeholder="Leave blank if no password"
             />
           </label>
-          <label className="field-label">
+          {kind === "postgresql" ? <label className="field-label">
             SSL Mode
             <select
               aria-label="SSL Mode"
@@ -270,8 +282,11 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
               <option value="require">Require TLS (identity unverified)</option>
               <option value="verifyFull">Require TLS and verify server identity</option>
             </select>
-          </label>
-          {sslMode === "verifyFull" && (
+          </label> : <label className="field-label">
+            <input type="checkbox" checked={verifyServer} onChange={(event) => setVerifyServer(event.target.checked)} />
+            Require TLS and verify server identity
+          </label>}
+          {(kind === "postgresql" ? sslMode === "verifyFull" : verifyServer) && (
             <label className="field-label">
               CA certificate path
               <input

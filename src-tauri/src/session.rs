@@ -16,6 +16,7 @@ use crate::{
     catalog::ObjectRef,
     connectors::{
         postgres::{explain_read, open_postgres, postgres_columns, postgres_row, ExplainError, PlanNode, PostgresCancel, PostgresDriver},
+        relational::{self, Client as RemoteClient, RemoteError},
         sqlite::SqliteConnector,
     },
     domain::{ConnectionConfig, ConnectionProfile},
@@ -45,6 +46,8 @@ pub(crate) enum SessionError {
     Transaction(String),
     #[error(transparent)]
     RowEdit(#[from] row_edits::RowEditError),
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
     #[error("Could not open the connection: {0}")]
     Open(String),
     #[error(transparent)]
@@ -136,11 +139,13 @@ impl Drop for ControlGuard<'_> {
 enum Interrupt {
     Sqlite(rusqlite::InterruptHandle),
     Postgres(Box<PostgresCancel>),
+    DriverOwned,
 }
 
 impl Interrupt {
     async fn send(&self) -> Option<String> {
         match self {
+            Self::DriverOwned => None,
             Self::Sqlite(handle) => {
                 handle.interrupt();
                 None
@@ -189,6 +194,12 @@ impl SessionStore {
                 let cancel = driver.cancel_handle(&client);
                 tokio::spawn(postgres_worker(client, driver, inbox, worker_transaction));
                 Interrupt::Postgres(Box::new(cancel))
+            }
+            config if relational::supported(config) => {
+                let client = RemoteClient::open(profile, password).await
+                    .map_err(|error| SessionError::Open(error.to_string()))?;
+                tokio::spawn(remote_worker(client, inbox, worker_transaction));
+                Interrupt::DriverOwned
             }
             _ => return Err(SessionError::Unsupported),
         };
@@ -711,6 +722,111 @@ fn pg_edit_control_error(tx: &SharedTransaction, error: tokio_postgres::Error, n
         if nested { set_phase(tx, TransactionPhase::Failed); }
         row_edits::RowEditError::Postgres(error).into()
     }
+}
+
+async fn remote_worker(
+    mut client: RemoteClient, mut inbox: mpsc::Receiver<Request>, tx: SharedTransaction,
+) {
+    while let Some(message) = inbox.recv().await {
+        match message {
+            Request::Run(work) => {
+                let state = *tx.lock().expect("transaction");
+                let result = async {
+                    if state.phase == TransactionPhase::Unknown {
+                        return Err(RemoteError::Unknown("Reopen the connection before running more SQL.".into()));
+                    }
+                    if work.operation.cancellation_requested() { return Err(RemoteError::Cancelled); }
+                    if state.mode == TransactionMode::Manual && state.phase == TransactionPhase::Idle
+                        && explicit_transaction(&work.sql).is_none()
+                    {
+                        client.begin().await?;
+                    }
+                    client.run(&work.sql, &work.operation).await
+                }.await;
+                let result = reconcile_remote(&mut client, &tx, result).await;
+                let operation = work.operation;
+                match result {
+                    Ok(affected) => operation.finish(OperationState::Completed, affected, None),
+                    Err(RemoteError::Cancelled) => operation.finish(OperationState::Cancelled, None, None),
+                    Err(error @ RemoteError::Unknown(_)) =>
+                        operation.finish(OperationState::Unknown, None, Some(error.to_string())),
+                    Err(error) => operation.finish(OperationState::Failed, None, Some(error.to_string())),
+                }
+            }
+            Request::Control(control, reply) => {
+                let result = match transaction_command(&tx, control) {
+                    Ok(Some(action)) => {
+                        let result = client.command(action.sql()).await;
+                        reconcile_remote(&mut client, &tx, result).await
+                            .map(|_| *tx.lock().expect("transaction")).map_err(SessionError::from)
+                    }
+                    Ok(None) => Ok(*tx.lock().expect("transaction")),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
+            }
+            Request::ApplyEdits(object, changes, reply) => {
+                let result = apply_remote_edits(&mut client, &tx, &object, changes).await;
+                let _ = reply.send(result);
+            }
+            Request::Explain(_, reply) => { let _ = reply.send(Err(SessionError::Unsupported)); }
+        }
+    }
+}
+
+async fn reconcile_remote<T>(
+    client: &mut RemoteClient, tx: &SharedTransaction, result: Result<T, RemoteError>,
+) -> Result<T, RemoteError> {
+    if matches!(result, Err(RemoteError::Unknown(_))) {
+        set_phase(tx, TransactionPhase::Unknown);
+        return result;
+    }
+    match client.transaction_phase().await {
+        Ok(phase) => {
+            set_phase(tx, phase);
+            result
+        }
+        Err(error) => {
+            set_phase(tx, TransactionPhase::Unknown);
+            Err(RemoteError::Unknown(error.to_string()))
+        }
+    }
+}
+
+async fn apply_remote_edits(
+    client: &mut RemoteClient, tx: &SharedTransaction, object: &ObjectRef, changes: Vec<RowChange>,
+) -> Result<u64, SessionError> {
+    if changes.is_empty() { return Ok(0); }
+    let state = *tx.lock().expect("transaction");
+    let nested = match state.phase {
+        TransactionPhase::Idle => false,
+        TransactionPhase::Pending => true,
+        TransactionPhase::Failed => return Err(SessionError::TransactionFailed),
+        TransactionPhase::Unknown => return Err(SessionError::TransactionUnknown),
+    };
+    let result = async {
+        if nested { client.savepoint().await?; } else { client.begin().await?; }
+        match client.edit_rows(object, changes).await {
+            Ok(count) => {
+                if nested {
+                    client.release_savepoint().await?;
+                } else if state.mode == TransactionMode::Auto {
+                    client.command("COMMIT").await?;
+                }
+                Ok(count)
+            }
+            Err(error @ RemoteError::Unknown(_)) => Err(error),
+            Err(error) => {
+                if nested {
+                    client.rollback_savepoint().await?;
+                } else {
+                    client.command("ROLLBACK").await?;
+                }
+                Err(error)
+            }
+        }
+    }.await;
+    Ok(reconcile_remote(client, tx, result).await?)
 }
 
 async fn postgres_finish(

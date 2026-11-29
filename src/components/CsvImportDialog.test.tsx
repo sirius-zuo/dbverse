@@ -49,6 +49,16 @@ beforeEach(() => {
 });
 
 describe("CsvImportDialog", () => {
+  it("validates mapped sample values before enabling confirmation", async () => {
+    const column = { ...detail.columns[0], databaseType: "integer" };
+    vi.mocked(previewCsv).mockResolvedValue({ fields: ["name"], sample: [["not an integer"]] });
+    render(<CsvImportDialog profile={profile} object={object}
+      detail={{ ...detail, columns: [column] }} onClose={vi.fn()} onImported={vi.fn()} />);
+    await userEvent.click(screen.getByRole("button", { name: /choose csv/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("CSV record 2");
+    expect(screen.getByRole("checkbox", { name: /i confirm importing these fields/i })).toBeDisabled();
+  });
+
   it("previews the chosen file and displays a bounded sample and destination", async () => {
     const user = userEvent.setup();
     render(<CsvImportDialog profile={profile} password="secret" object={object} detail={detail} onClose={vi.fn()} onImported={vi.fn()} />);

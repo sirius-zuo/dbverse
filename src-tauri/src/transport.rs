@@ -13,6 +13,15 @@ pub(crate) struct Endpoint {
     pub dial_address: Option<IpAddr>,
 }
 
+pub(crate) fn ensure_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // Some drivers use Rustls's process default. Explicitly select ring
+        // because the SQL Server driver also enables AWS-LC for its own TLS.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 pub(crate) fn tls_client(verify: bool, ca_path: Option<&str>) -> io::Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())

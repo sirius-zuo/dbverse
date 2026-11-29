@@ -41,7 +41,7 @@ pub(crate) struct ObjectDetail {
 }
 
 impl ObjectDetail {
-    fn definition(ddl: Option<String>) -> Self {
+    pub(crate) fn definition(ddl: Option<String>) -> Self {
         Self {
             ddl,
             columns: Vec::new(),
@@ -61,7 +61,7 @@ pub(crate) struct ColumnDetail {
     pub database_type: String,
     pub nullable: bool,
     pub default_expression: Option<String>,
-    primary_key_position: Option<i64>,
+    pub primary_key_position: Option<i64>,
     pub writable: bool,
     pub generated: bool,
     #[serde(skip)]
@@ -70,52 +70,52 @@ pub(crate) struct ColumnDetail {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ObjectDefinition {
-    name: String,
-    ddl: String,
+    pub name: String,
+    pub ddl: String,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ForeignKey {
-    name: String,
-    columns: Vec<String>,
-    target: ObjectRef,
-    target_columns: Vec<String>,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub target: ObjectRef,
+    pub target_columns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BrowseSpec {
-    object: ObjectRef,
-    sort: Vec<SortKey>,
-    filters: Vec<Filter>,
+    pub object: ObjectRef,
+    pub sort: Vec<SortKey>,
+    pub filters: Vec<Filter>,
 }
 
 #[derive(Debug, Deserialize)]
-struct SortKey {
-    column: String,
-    descending: bool,
+pub(crate) struct SortKey {
+    pub column: String,
+    pub descending: bool,
 }
 
 #[derive(Debug, Deserialize)]
-struct Filter {
-    column: String,
-    value: Value,
+pub(crate) struct Filter {
+    pub column: String,
+    pub value: Value,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BrowsePage {
-    result: ResultSet,
-    start: usize,
-    next_offset: Option<usize>,
+    pub result: ResultSet,
+    pub start: usize,
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CompletionTable {
-    schema: Option<String>,
-    name: String,
-    columns: Vec<String>,
+    pub schema: Option<String>,
+    pub name: String,
+    pub columns: Vec<String>,
 }
 
 pub(crate) async fn list_pg_completions(

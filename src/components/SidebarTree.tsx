@@ -9,6 +9,7 @@ import {
 import { listLanceDbDatasets, queryLanceDbDataset } from "../api/lancedb";
 import { listCatalog, objectKey, type ObjectRef } from "../api/catalog";
 import { extractApiError } from "../api/errors";
+import { remoteSqlKind } from "../api/databaseKinds";
 import { redisScanKeys } from "../api/redis";
 import { neo4jListLabels, neo4jListRelationshipTypes } from "../api/neo4j";
 
@@ -100,7 +101,7 @@ export function SidebarTree({
     profile.config.kind === "sqlite" ? profile.config.path : "";
   const lancedbPath =
     profile.config.kind === "lancedb" ? profile.config.path : "";
-  const isPg = profile.config.kind === "postgresql";
+  const isPg = profile.config.kind === "postgresql" || remoteSqlKind(profile.config.kind);
   const isRedis = profile.config.kind === "redis";
   const redisSeparator = profile.config.kind === "redis" ? profile.config.keySeparator : ":";
   const [redisTree, setRedisTree] = useState<NamespaceNode | null>(null);

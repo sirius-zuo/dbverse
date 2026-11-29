@@ -12,7 +12,11 @@ pub fn validate_profile(profile: &ConnectionProfile) -> Result<(), AppRuntimeErr
         }
         (DatabaseKind::Postgresql, ConnectionConfig::Postgresql {
             host, port, database, username, ..
-        }) if !host.trim().is_empty()
+        })
+        | (DatabaseKind::Mysql, ConnectionConfig::Mysql { host, port, database, username, .. })
+        | (DatabaseKind::Mariadb, ConnectionConfig::Mariadb { host, port, database, username, .. })
+        | (DatabaseKind::Sqlserver, ConnectionConfig::Sqlserver { host, port, database, username, .. })
+        if !host.trim().is_empty()
             && *port > 0
             && !database.trim().is_empty()
             && !username.trim().is_empty() =>

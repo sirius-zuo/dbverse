@@ -9,6 +9,7 @@ use crate::{
     connectors::{
         lancedb::{arrow_value_to_result_value, lance_filter_sql, LanceFilter},
         postgres::{open_postgres, postgres_columns, postgres_row},
+        relational::{self, Client as RemoteClient},
         sqlite::SqliteConnector,
     },
     domain::{ConnectionConfig, ConnectionProfile},
@@ -60,6 +61,13 @@ pub(crate) async fn collect_preview(
         }
         (ConnectionConfig::Postgresql { .. }, PreviewRequest::Catalog { request }) => {
             postgres_preview(&profile, password.as_deref(), &request, &operation).await
+        }
+        (config, PreviewRequest::Catalog { request }) if relational::supported(config) => {
+            async {
+                let mut client = RemoteClient::open(&profile, password.as_deref()).await?;
+                client.preview(&request, &operation).await?;
+                Ok(())
+            }.await
         }
         (ConnectionConfig::Lancedb { path }, PreviewRequest::Lance { table, filters }) => {
             lance_preview(path, &table, &filters, &operation).await

@@ -70,12 +70,13 @@ interface Props {
   onRun(text: string): void;
   dialect: SqlDialect;
   completion?: CompletionTable[];
+  defaultSchema?: string;
 }
 
 const noCompletions: CompletionTable[] = [];
 
 export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
-  { text, onChange, onRun, dialect, completion = noCompletions },
+  { text, onChange, onRun, dialect, completion = noCompletions, defaultSchema },
   ref,
 ) {
   const host = useRef<HTMLDivElement>(null);
@@ -127,9 +128,9 @@ export const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(
     view.current?.dispatch({ effects: language.current.reconfigure(sql({
       dialect: dialects[dialect],
       schema: buildCompletionSchema(completion),
-      defaultSchema: dialect === "postgresql" ? "public" : undefined,
+      defaultSchema: defaultSchema ?? (dialect === "postgresql" ? "public" : undefined),
     })) });
-  }, [dialect, completion]);
+  }, [dialect, completion, defaultSchema]);
 
   useLayoutEffect(() => {
     const editor = view.current;

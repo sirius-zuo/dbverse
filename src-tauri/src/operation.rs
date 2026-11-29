@@ -64,6 +64,7 @@ pub(crate) struct Operation {
     id: Uuid,
     started: Instant,
     record: Mutex<Record>,
+    stop: tokio::sync::Notify,
 }
 
 struct Record {
@@ -131,6 +132,7 @@ impl Operation {
         Self {
             id,
             started: Instant::now(),
+            stop: tokio::sync::Notify::new(),
             record: Mutex::new(Record {
                 status: OperationStatus {
                     id,
@@ -175,6 +177,7 @@ impl Operation {
         }
         record.status.state = OperationState::CancellationRequested;
         record.stopping = true;
+        self.stop.notify_one();
         true
     }
 
@@ -188,6 +191,12 @@ impl Operation {
 
     pub(crate) fn cancellation_requested(&self) -> bool {
         self.status().state == OperationState::CancellationRequested
+    }
+
+    pub(crate) async fn wait_for_stop(&self) {
+        while !self.cancellation_requested() {
+            self.stop.notified().await;
+        }
     }
 
     pub(crate) fn publish(&self, columns: Vec<ResultColumn>) -> Result<(), SpoolError> {

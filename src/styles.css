@@ -1568,6 +1568,7 @@ button:focus, input:focus, textarea:focus, select:focus { outline: none; }
 
 .db-type-cards {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
   justify-content: center;
 }

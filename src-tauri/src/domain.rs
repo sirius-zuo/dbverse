@@ -9,6 +9,9 @@ pub enum DatabaseKind {
     Lancedb,
     Redis,
     Neo4j,
+    Mysql,
+    Mariadb,
+    Sqlserver,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +82,30 @@ pub enum ConnectionConfig {
         scheme: Neo4jScheme,
         username: String,
         database: String,
+    },
+    Mysql {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
+    },
+    Mariadb {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
+    },
+    Sqlserver {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
     },
 }
 

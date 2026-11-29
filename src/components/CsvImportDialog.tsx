@@ -44,6 +44,34 @@ function outcomeLabel(status: OperationStatus): string {
   }
 }
 
+function sampleIssue(
+  preview: CsvPreview | null, mapping: CsvColumnMapping[], detail: ObjectDetail, hasHeader: boolean,
+): string | null {
+  if (!preview) return null;
+  const mapped = mapping.map((entry) => ({
+    ...entry, detail: detail.columns.find((column) => column.name === entry.column),
+  }));
+  for (const [index, row] of preview.sample.entries()) {
+    for (const entry of mapped) {
+      if (!entry.detail) continue;
+      const value = row[entry.sourceIndex];
+      const type = entry.detail.databaseType.toLowerCase().match(/^[a-z]+/)?.[0] ?? "";
+      const prefix = `CSV record ${index + (hasHeader ? 2 : 1)}. Column ${entry.column}`;
+      if (value === null) {
+        if (!entry.detail.nullable) return `${prefix} requires a non-NULL value.`;
+      } else if (value !== undefined) {
+        if (/^(?:tinyint|smallint|mediumint|int|integer|bigint|int2|int4|int8)$/.test(type)
+          && !/^[+-]?\d+$/.test(value.trim())) return `${prefix} requires an integer.`;
+        if (/^(?:decimal|numeric|real|float|double)$/.test(type)
+          && !/^[+-]?(?:(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|nan|infinity)$/i.test(value.trim())) {
+          return `${prefix} requires a number.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function CsvImportDialog({ profile, password, object, detail, onClose, onImported }: Props) {
   const title = useId();
   const [path, setPath] = useState<string | null>(null);
@@ -68,7 +96,7 @@ export function CsvImportDialog({ profile, password, object, detail, onClose, on
   const mappedColumns = new Set(mapping.map(({ column }) => column));
   const missing = writableColumns.find((column) => !column.nullable && !column.defaultExpression && !mappedColumns.has(column.name));
   const mappingError = mapping.length !== mappedColumns.size ? "Map each destination column only once."
-    : missing ? `Map required column ${missing.name}.` : null;
+    : missing ? `Map required column ${missing.name}.` : sampleIssue(preview, mapping, detail, hasHeader);
   const active = operation !== null && (status === null || status.state === "running" || status.state === "cancellationRequested");
 
   useEffect(() => {

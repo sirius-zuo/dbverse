@@ -186,3 +186,25 @@ describe("NewConnectionForm — browse button", () => {
     expect(invokeMock).toHaveBeenCalledWith("select_directory");
   });
 });
+
+it.each([["mysql", 3306, "root"], ["mariadb", 3306, "root"], ["sqlserver", 1433, "sa"]] as const)(
+  "builds a %s profile with verified TLS and a separate password", async (kind, port, username) => {
+    const onConnect = vi.fn();
+    const view = render(<NewConnectionForm kind={kind} onConnect={onConnect} onCancel={vi.fn()} />);
+    expect(screen.getByLabelText("Port")).toHaveValue(port);
+    expect(screen.getByLabelText("Require TLS and verify server identity")).toBeChecked();
+    await userEvent.clear(screen.getByLabelText("Database"));
+    await userEvent.type(screen.getByLabelText("Database"), "fixture");
+    await userEvent.type(screen.getByLabelText("CA certificate path"), "/fixtures/private-ca.pem");
+    await userEvent.type(screen.getByLabelText("Password"), "ephemeral password");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    const profile = onConnect.mock.calls[0][0] as ConnectionProfile;
+    expect(profile.config).toEqual({ kind, host: "localhost", port, username, database: "fixture",
+      tls: { rootCertificate: "/fixtures/private-ca.pem" } });
+    expect(onConnect.mock.calls[0][1]).toBe("ephemeral password");
+    view.unmount();
+    render(<NewConnectionForm kind={kind} initialProfile={profile} onConnect={onConnect} onCancel={vi.fn()} />);
+    expect(screen.getByLabelText("CA certificate path")).toHaveValue("/fixtures/private-ca.pem");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+  },
+);

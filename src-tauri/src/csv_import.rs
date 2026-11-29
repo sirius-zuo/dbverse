@@ -14,7 +14,10 @@ use crate::{
         describe_pg_object, describe_sqlite_table, pg_qualified, ColumnDetail, ObjectDetail,
         ObjectKind, ObjectRef,
     },
-    connectors::postgres::open_postgres,
+    connectors::{
+        postgres::open_postgres,
+        relational::{self, Client as RemoteClient, RemoteError},
+    },
     domain::{ConnectionConfig, ConnectionProfile},
     operation::{Operation, OperationState, OperationStatus},
     row_edits::{
@@ -468,6 +471,83 @@ async fn pg_import(
     }
 }
 
+async fn remote_import(
+    mut client: RemoteClient,
+    object: ObjectRef,
+    path: PathBuf,
+    options: CsvOptions,
+    mapping: Vec<CsvMapping>,
+    operation: &Operation,
+) -> Result<u64, ImportError> {
+    ensure_running(operation)?;
+    if object.kind != ObjectKind::Table {
+        return Err(destination("The destination must be a base table."));
+    }
+    let (mut input, options) = tokio::task::spawn_blocking(move || {
+        Input::open(&path, &options).map(|input| (input, options))
+    })
+    .await
+    .map_err(destination)??;
+    client.begin().await.map_err(destination)?;
+    let result = async {
+        client
+            .lock_import_target(&object)
+            .await
+            .map_err(destination)?;
+        let detail = client.describe(&object).await.map_err(destination)?;
+        let columns = columns(&detail, &mapping, input.fields.len())?;
+        let mut count = 0;
+        loop {
+            ensure_running(operation)?;
+            let (updated_input, batch) = tokio::task::spawn_blocking(move || {
+                input.batch(BATCH_SIZE).map(|batch| (input, batch))
+            })
+            .await
+            .map_err(destination)??;
+            input = updated_input;
+            if batch.is_empty() {
+                break;
+            }
+            for (number, row) in batch {
+                ensure_running(operation)?;
+                let values = row_values(&row, &options, &mapping, &columns, number)?
+                    .into_iter()
+                    .map(|value| value.map(str::to_owned))
+                    .collect::<Vec<_>>();
+                client
+                    .insert_csv_row(&object, &columns, &values)
+                    .await
+                    .map_err(|error| at_record(number, error))?;
+                count += 1;
+            }
+            operation.set_progress(count);
+        }
+        ensure_running(operation)?;
+        Ok(count as u64)
+    }
+    .await;
+    match result {
+        Ok(count) => client
+            .command("COMMIT")
+            .await
+            .map(|_| count)
+            .map_err(|error| {
+                if matches!(error, RemoteError::Unknown(_)) {
+                    ImportError::Unknown(error.to_string())
+                } else {
+                    destination(error)
+                }
+            }),
+        Err(error) => {
+            client
+                .command("ROLLBACK")
+                .await
+                .map_err(|error| ImportError::Unknown(error.to_string()))?;
+            Err(error)
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ImportJobs(Arc<Mutex<HashMap<Uuid, Arc<Operation>>>>);
 
@@ -512,6 +592,14 @@ impl ImportJobs {
                     match open_postgres(&profile, password.as_deref(), None).await {
                         Ok((client, _driver)) => {
                             pg_import(client, object, path, options, mapping, &operation).await
+                        }
+                        Err(error) => Err(destination(error)),
+                    }
+                }
+                config if relational::supported(config) => {
+                    match RemoteClient::open(&profile, password.as_deref()).await {
+                        Ok(client) => {
+                            remote_import(client, object, path, options, mapping, &operation).await
                         }
                         Err(error) => Err(destination(error)),
                     }

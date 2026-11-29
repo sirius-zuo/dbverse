@@ -4,6 +4,8 @@ import { PostgresWorkspace } from "../workspaces/postgres/PostgresWorkspace";
 import { SQLiteWorkspace } from "../workspaces/sqlite/SQLiteWorkspace";
 import { RedisWorkspace } from "../workspaces/redis/RedisWorkspace";
 import { Neo4jWorkspace } from "../workspaces/neo4j/Neo4jWorkspace";
+import { RelationalWorkspace } from "../workspaces/relational/RelationalWorkspace";
+import { remoteSqlKind } from "../api/databaseKinds";
 
 interface WorkspaceRouterProps {
   profile: ConnectionProfile | null;
@@ -66,6 +68,12 @@ export function WorkspaceRouter({ profile, tabId, sessionPassword, selectedTable
         onKeyPreviewClose={onTablePreviewClose}
       />
     );
+  }
+
+  if (remoteSqlKind(profile.kind)) {
+    return <RelationalWorkspace profile={profile} tabId={tabId} dialect={profile.kind}
+      initialPassword={sessionPassword} onTablePreviewClose={onTablePreviewClose}
+      selectedTable={selectedTable?.profileId === profile.id ? selectedTable.object ?? null : null} />;
   }
 
   if (profile.kind === "neo4j") {

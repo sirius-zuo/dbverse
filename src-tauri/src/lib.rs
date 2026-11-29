@@ -14,6 +14,8 @@ pub mod query_safety;
 pub mod redis_model;
 pub mod result_model;
 mod row_edits;
+#[cfg(test)]
+mod relational_workflow_tests;
 mod csv_import;
 pub mod sqlite_schema;
 mod transport;
@@ -350,6 +352,10 @@ async fn list_catalog(
     profile: domain::ConnectionProfile,
     password: Option<String>,
 ) -> Result<Vec<catalog::ObjectRef>, AppRuntimeError> {
+    if connectors::relational::supported(&profile.config) {
+        let mut client = connectors::relational::Client::open(&profile, password.as_deref()).await.map_err(catalog_error)?;
+        return client.list_objects().await.map_err(catalog_error);
+    }
     let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
         .await.map_err(catalog_error)?;
     catalog::list_pg_objects(&client).await.map_err(catalog_error)
@@ -360,6 +366,10 @@ async fn catalog_completions(
     profile: domain::ConnectionProfile,
     password: Option<String>,
 ) -> Result<Vec<catalog::CompletionTable>, AppRuntimeError> {
+    if connectors::relational::supported(&profile.config) {
+        let mut client = connectors::relational::Client::open(&profile, password.as_deref()).await.map_err(catalog_error)?;
+        return client.completions().await.map_err(catalog_error);
+    }
     if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
         let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(catalog_error)?;
@@ -376,6 +386,10 @@ async fn describe_catalog_object(
     password: Option<String>,
     object: catalog::ObjectRef,
 ) -> Result<catalog::ObjectDetail, AppRuntimeError> {
+    if connectors::relational::supported(&profile.config) {
+        let mut client = connectors::relational::Client::open(&profile, password.as_deref()).await.map_err(catalog_error)?;
+        return client.describe(&object).await.map_err(catalog_error);
+    }
     if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
         let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(catalog_error)?;
@@ -394,6 +408,14 @@ async fn browse_catalog_rows(
     start: usize,
     limit: usize,
 ) -> Result<catalog::BrowsePage, AppRuntimeError> {
+    if connectors::relational::supported(&profile.config) {
+        let mut client = connectors::relational::Client::open(&profile, password.as_deref()).await.map_err(catalog_error)?;
+        let operation = operation::Operation::new();
+        client.preview(&request, &operation).await.map_err(catalog_error)?;
+        let id = operation.status().result_id.ok_or_else(|| catalog_error("No columns are available."))?;
+        let page = operation.page(id, start, limit).map_err(catalog_error)?;
+        return Ok(catalog::BrowsePage { result: page.result, start, next_offset: page.next_offset });
+    }
     if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
         let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(catalog_error)?;
@@ -916,6 +938,7 @@ async fn neo4j_list_relationship_types(
 }
 
 pub fn run() {
+    transport::ensure_crypto_provider();
     tauri::Builder::default()
         .manage(session::SessionStore::default())
         .manage(export::CaptureStore::default())

@@ -1,18 +1,20 @@
 import { useState } from "react";
 import type { DatabaseKind } from "../api/types";
+import { remoteSqlLabels } from "../api/databaseKinds";
 
 interface Props {
   activeKind: DatabaseKind;
   onSelect(kind: DatabaseKind): void;
 }
 
-const KINDS: DatabaseKind[] = ["sqlite", "postgresql", "lancedb", "redis", "neo4j"];
+const KINDS: DatabaseKind[] = ["sqlite", "postgresql", "mysql", "mariadb", "sqlserver", "lancedb", "redis", "neo4j"];
 const LABELS: Record<DatabaseKind, string> = {
   sqlite: "SQLite",
   postgresql: "PostgreSQL",
   lancedb: "LanceDB",
   redis: "Redis",
   neo4j: "Neo4j",
+  ...remoteSqlLabels,
 };
 
 export function TypeDropdown({ activeKind, onSelect }: Props) {
