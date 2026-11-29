@@ -3,8 +3,9 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { LanceDbWorkspace } from "./LanceDbWorkspace";
-import { describeLanceDbVectors, queryLanceDbDataset, searchLanceDb } from "../../api/lancedb";
+import { describeLanceDbVectors, searchLanceDb } from "../../api/lancedb";
 import { embedTextOpenAI } from "../../api/embeddings";
+import { capturedPreviewStatus, readCapturedPage, startCapturedPreview } from "../../api/transfer";
 import type { ConnectionProfile } from "../../api/types";
 
 vi.mock("../../api/lancedb", () => ({
@@ -24,19 +25,32 @@ const profile: ConnectionProfile = {
   lastUsedAt: null,
 };
 
+vi.mock("../../api/transfer", async (original) => ({
+  ...await original<typeof import("../../api/transfer")>(),
+  startCapturedPreview: vi.fn(),
+  capturedPreviewStatus: vi.fn(),
+  readCapturedPage: vi.fn(),
+  releaseCapture: vi.fn().mockResolvedValue(undefined),
+}));
+
 beforeEach(() => {
-  vi.mocked(queryLanceDbDataset).mockImplementation(async ({ table, offset, limit }) => {
-    const rowCount = table === "large" ? 101 : table === "small" ? 2 : 0;
-    const columns = [{ name: "id", valueType: "integer" as const, databaseType: "int64" }];
-    const length = Math.max(0, Math.min(limit, rowCount - offset));
-    return [
-      { name: table, columnNames: ["id"], columnTypes: ["int64"], rowCount },
-      {
-        columns,
-        rows: Array.from({ length }, (_, index) => [{ type: "integer", value: index + offset }]),
-        metadata: { rowCount: length, elapsedMs: null, operationId: null, notice: null },
-      },
-    ];
+  const totals = new Map<string, number>();
+  vi.mocked(startCapturedPreview).mockImplementation(async (owner, _profile, request) => {
+    if (request.kind !== "lance") throw new Error("expected a LanceDB dataset");
+    totals.set(owner, request.table === "large" ? 101 : request.table === "small" ? 2 : 0);
+  });
+  vi.mocked(capturedPreviewStatus).mockImplementation(async (owner) => ({
+    id: owner, state: "completed", resultId: owner, fetchedRows: totals.get(owner) ?? 0,
+    affectedRows: null, elapsedMs: 1, message: null,
+  }));
+  vi.mocked(readCapturedPage).mockImplementation(async (owner, _result, start, limit) => {
+    const total = totals.get(owner) ?? 0;
+    const length = Math.max(0, Math.min(limit, total - start));
+    return { start, nextOffset: start + length < total ? start + length : null, result: {
+      columns: [{ name: "id", valueType: "integer", databaseType: "int64" }],
+      rows: Array.from({ length }, (_, index) => [{ type: "integer", value: index + start }]),
+      metadata: { rowCount: length, elapsedMs: null, operationId: null, notice: null },
+    } };
   });
 });
 
@@ -52,7 +66,8 @@ it("pages beyond the first batch and resets on switching datasets", async () => 
   expect(await screen.findByText("101-101 of 101")).toBeInTheDocument();
   rerender(select("small"));
   expect(await screen.findByText("1-2 of 2")).toBeInTheDocument();
-  expect(queryLanceDbDataset).toHaveBeenLastCalledWith(expect.objectContaining({ table: "small", offset: 0 }));
+  expect(startCapturedPreview).toHaveBeenLastCalledWith(expect.any(String), profile, { kind: "lance", table: "small" }, undefined);
+  expect(readCapturedPage).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), 0, 50);
   rerender(select("empty"));
   expect(await screen.findByText("0-0 of 0")).toBeInTheDocument();
 });
@@ -76,5 +91,5 @@ it("selects a vector column from the table schema and searches it", async () => 
   await userEvent.click(screen.getByRole("button", { name: "Embed + Search" }));
   expect(searchLanceDb).toHaveBeenCalledWith({
     path: "/test", table: "vectors", vectorField: "second_vector", vector: [0, 0], topK: 10,
-  });
+  }, expect.any(String));
 });

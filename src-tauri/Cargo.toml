@@ -39,6 +39,8 @@ reqwest = { version = "0.12", features = ["json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 sqlparser = { version = "0.61", default-features = false, features = ["std"] }
+csv = "1"
+base64 = "0.22"
 lancedb = "0.30"
 arrow-array = "58"
 arrow-schema = "58"

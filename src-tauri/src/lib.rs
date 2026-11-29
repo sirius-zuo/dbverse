@@ -7,6 +7,8 @@ pub mod neo4j_model;
 pub mod profiles;
 mod query_library;
 mod operation;
+mod export;
+mod preview;
 mod session;
 pub mod query_safety;
 pub mod redis_model;
@@ -381,11 +383,115 @@ async fn browse_catalog_rows(
     catalog::browse_pg_rows(&client, &request, start, limit).await.map_err(catalog_error)
 }
 
+fn export_error(error: impl std::fmt::Display) -> AppRuntimeError {
+    AppRuntimeError::User(AppError::query_failed("Result transfer failed.", error))
+}
+
+#[tauri::command]
+async fn start_captured_preview(
+    captures: tauri::State<'_, export::CaptureStore>,
+    owner: uuid::Uuid,
+    profile: domain::ConnectionProfile,
+    password: Option<String>,
+    request: preview::PreviewRequest,
+) -> Result<(), AppRuntimeError> {
+    let operation = captures.reserve(owner);
+    tauri::async_runtime::spawn(preview::collect_preview(profile, password, request, operation));
+    Ok(())
+}
+
+#[tauri::command]
+fn captured_preview_status(
+    captures: tauri::State<'_, export::CaptureStore>,
+    owner: uuid::Uuid,
+) -> Result<operation::OperationStatus, AppRuntimeError> {
+    Ok(captures.get(owner).map_err(export_error)?.status())
+}
+
+#[tauri::command]
+async fn captured_preview_page(
+    captures: tauri::State<'_, export::CaptureStore>,
+    owner: uuid::Uuid,
+    result: uuid::Uuid,
+    start: usize,
+    limit: usize,
+) -> Result<operation::ResultPage, AppRuntimeError> {
+    let capture = captures.get(owner).map_err(export_error)?;
+    tauri::async_runtime::spawn_blocking(move || capture.page(result, start, limit))
+        .await.map_err(export_error)?.map_err(export_error)
+}
+
+#[tauri::command]
+fn release_capture(captures: tauri::State<'_, export::CaptureStore>, owner: uuid::Uuid) {
+    captures.release(owner);
+}
+
+#[tauri::command]
+async fn choose_export_destination(format: export::ExportFormat) -> Option<std::path::PathBuf> {
+    let extension = format.extension();
+    rfd::AsyncFileDialog::new().set_title("Export query results")
+        .add_filter(extension, &[extension])
+        .set_file_name(format!("results.{extension}"))
+        .save_file().await.map(|file| file.path().to_path_buf())
+}
+
+#[tauri::command]
+async fn export_result(
+    sessions: tauri::State<'_, session::SessionStore>,
+    captures: tauri::State<'_, export::CaptureStore>,
+    exports: tauri::State<'_, export::ExportJobs>,
+    source: export::ResultSource,
+    scope: export::ExportScope,
+    format: export::ExportFormat,
+    destination: std::path::PathBuf,
+) -> Result<uuid::Uuid, AppRuntimeError> {
+    let (capture, result) = match source {
+        export::ResultSource::Session { owner, result } =>
+            (sessions.captured_result(owner, result).map_err(export_error)?, result),
+        export::ResultSource::Capture { owner, result } =>
+            (captures.get(owner).map_err(export_error)?, result),
+    };
+    exports.start(capture, result, scope, format, destination).map_err(export_error)
+}
+
+#[tauri::command]
+fn poll_export(exports: tauri::State<'_, export::ExportJobs>, job: uuid::Uuid) -> Result<export::ExportStatus, AppRuntimeError> {
+    exports.poll(job).map_err(export_error)
+}
+
+#[tauri::command]
+fn cancel_export(exports: tauri::State<'_, export::ExportJobs>, job: uuid::Uuid) {
+    exports.cancel(job);
+}
+
+#[tauri::command]
+fn release_export(exports: tauri::State<'_, export::ExportJobs>, job: uuid::Uuid) {
+    exports.release(job);
+}
+
+async fn capture_result(
+    captures: &export::CaptureStore,
+    owner: uuid::Uuid,
+    result: result_model::ResultSet,
+) -> Result<result_model::ResultSet, AppRuntimeError> {
+    let captures = captures.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut result = result;
+        if !result.columns.is_empty() {
+            let id = captures.complete(owner, &result).map_err(export_error)?;
+            result.metadata.operation_id = Some(id.to_string());
+        }
+        Ok(result)
+    }).await.map_err(export_error)?
+}
+
 #[tauri::command]
 async fn search_lancedb(
+    captures: tauri::State<'_, export::CaptureStore>,
+    owner: Option<uuid::Uuid>,
     request: connectors::lancedb::LanceSearchRequest,
 ) -> Result<result_model::ResultSet, AppRuntimeError> {
-    connectors::lancedb::search_lancedb(request)
+    let result = connectors::lancedb::search_lancedb(request)
         .await
         .map_err(|error| {
             AppRuntimeError::User(errors::AppError {
@@ -398,7 +504,8 @@ async fn search_lancedb(
                 technical_details: Some(error.to_string()),
                 operation_id: None,
             })
-        })
+        })?;
+    if let Some(owner) = owner { capture_result(captures.inner(), owner, result).await } else { Ok(result) }
 }
 
 #[tauri::command]
@@ -681,11 +788,17 @@ fn classify_cypher_statement(cypher: String) -> StatementClassification {
 
 #[tauri::command]
 async fn neo4j_execute_query(
+    captures: tauri::State<'_, export::CaptureStore>,
+    owner: Option<uuid::Uuid>,
     profile: domain::ConnectionProfile,
     password: Option<String>,
     cypher: String,
 ) -> Result<Neo4jQueryResult, AppRuntimeError> {
-    connectors::neo4j_connector::execute_neo4j_query(&profile, password.as_deref(), &cypher).await
+    let mut result = connectors::neo4j_connector::execute_neo4j_query(&profile, password.as_deref(), &cypher).await?;
+    if let Some(owner) = owner {
+        result.table = capture_result(captures.inner(), owner, result.table).await?;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -707,6 +820,8 @@ async fn neo4j_list_relationship_types(
 pub fn run() {
     tauri::Builder::default()
         .manage(session::SessionStore::default())
+        .manage(export::CaptureStore::default())
+        .manage(export::ExportJobs::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
             classify_statement,
@@ -732,6 +847,15 @@ pub fn run() {
             read_page,
             stop_operation,
             close_session,
+            start_captured_preview,
+            captured_preview_status,
+            captured_preview_page,
+            release_capture,
+            choose_export_destination,
+            export_result,
+            poll_export,
+            cancel_export,
+            release_export,
             session_transaction,
             tab_transaction,
             set_transaction_mode,

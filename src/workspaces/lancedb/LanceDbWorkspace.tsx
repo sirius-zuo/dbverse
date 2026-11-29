@@ -1,8 +1,10 @@
-import { useState, useEffect } from "react";
-import type { ConnectionProfile, ResultSet, DatasetSelection, LanceDbDatasetSchema } from "../../api/types";
+import { useState, useEffect, useMemo } from "react";
+import type { ConnectionProfile, ResultSet, DatasetSelection } from "../../api/types";
 import { embedTextOpenAI } from "../../api/embeddings";
-import { searchLanceDb, queryLanceDbDataset, describeLanceDbVectors } from "../../api/lancedb";
+import { searchLanceDb, describeLanceDbVectors } from "../../api/lancedb";
 import { extractApiError } from "../../api/errors";
+import { useCapturedPreview } from "../../components/useCapturedPreview";
+import { useResultCapture } from "../../components/useResultCapture";
 import { ResultGrid } from "../../components/ResultGrid";
 
 interface LanceDbWorkspaceProps {
@@ -30,6 +32,8 @@ export function LanceDbWorkspace({
   const [topK, setTopK] = useState(10);
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<ResultSet | null>(null);
+  const [running, setRunning] = useState(false);
+  const { owner, executeCaptured } = useResultCapture();
   const [message, setMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -50,22 +54,21 @@ export function LanceDbWorkspace({
   }, [path, table]);
 
   async function runEmbeddingSearch() {
+    if (running) return;
+    setRunning(true);
     setMessage(null);
     try {
-      const embedding = await embedTextOpenAI(baseUrl, apiKey, model, query);
-      setResult(
-        await searchLanceDb({
-          path,
-          table: table.trim(),
-          vectorField,
-          vector: embedding.vector,
-          topK,
-        })
-      );
+      const result = await executeCaptured(async (owner) => {
+        const embedding = await embedTextOpenAI(baseUrl, apiKey, model, query);
+        return searchLanceDb({
+          path, table: table.trim(), vectorField, vector: embedding.vector, topK,
+        }, owner);
+      });
+      if (result) setResult(result);
     } catch (error) {
-      setMessage(
-        extractApiError(error, "Embedding search failed.")
-      );
+      setMessage(extractApiError(error, "Embedding search failed."));
+    } finally {
+      setRunning(false);
     }
   }
 
@@ -78,7 +81,7 @@ export function LanceDbWorkspace({
         </div>
         <button
           onClick={runEmbeddingSearch}
-          disabled={!!selectedDataset || !baseUrl.trim() || !query.trim() || !vectorField}
+          disabled={running || !!selectedDataset || !baseUrl.trim() || !query.trim() || !vectorField}
         >
           Embed + Search
         </button>
@@ -86,7 +89,7 @@ export function LanceDbWorkspace({
 
       {selectedDataset && path && (
         <DatasetPreview key={JSON.stringify([path, selectedDataset.datasetName])}
-          path={path} datasetName={selectedDataset.datasetName} onDatasetPreviewClose={onDatasetPreviewClose} />
+          profile={profile} datasetName={selectedDataset.datasetName} onDatasetPreviewClose={onDatasetPreviewClose} />
       )}
 
       {/* Embedding Search Controls */}
@@ -167,66 +170,33 @@ export function LanceDbWorkspace({
       {vectorMessage && !selectedDataset && <div className="error-banner">{vectorMessage}</div>}
       {message ? <div className="error-banner">{message}</div> : null}
       {result && <p className="lancedb-results-label">Query results</p>}
-      <ResultGrid result={result} />
+      <ResultGrid result={result} exportData={owner && result?.metadata.operationId ? {
+        source: { kind: "capture", owner, result: result.metadata.operationId },
+        start: 0, complete: true,
+      } : undefined} />
     </section>
   );
 }
 
 function DatasetPreview({
-  path,
+  profile,
   datasetName,
   onDatasetPreviewClose,
 }: {
-  path: string;
+  profile: ConnectionProfile;
   datasetName: string;
   onDatasetPreviewClose(): void;
 }) {
-  // Dataset browsing state
-  const [datasetSchema, setDatasetSchema] = useState<LanceDbDatasetSchema | null>(null);
-  const [dataResult, setDataResult] = useState<ResultSet | null>(null);
-  const [dataLoading, setDataLoading] = useState(true);
-  const [dataError, setDataError] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
-
-  // Load dataset data
-  useEffect(() => {
-    let cancelled = false;
-    const loadData = async () => {
-      setDataLoading(true);
-      setDataError(null);
-      try {
-        const [schema, resultSet] = await queryLanceDbDataset({
-          path,
-          table: datasetName,
-          offset: page * pageSize,
-          limit: pageSize,
-          sortColumn: null,
-          sortDirection: null,
-        });
-        if (!cancelled) {
-          setDatasetSchema(schema);
-          setDataResult(resultSet);
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setDataError(extractApiError(e, "Failed to load dataset"));
-        }
-      } finally {
-        if (!cancelled) setDataLoading(false);
-      }
-    };
-    loadData();
-    return () => { cancelled = true; };
-  }, [path, datasetName, page, pageSize]);
-
-  const totalPages = datasetSchema
-    ? Math.max(1, Math.ceil(datasetSchema.rowCount / pageSize))
-    : 1;
+  const request = useMemo(() => ({ kind: "lance" as const, table: datasetName }), [datasetName]);
+  const preview = useCapturedPreview(profile, request, page * pageSize, pageSize);
+  const dataLoading = preview.loading;
+  const dataError = preview.error;
+  const dataResult = preview.page?.result;
+  const totalPages = Math.max(1, Math.ceil(preview.fetched / pageSize));
   const startRow = dataResult?.rows.length ? page * pageSize + 1 : 0;
-  const endRow = datasetSchema
-    ? (dataResult?.rows.length ? startRow + dataResult.rows.length - 1 : 0)
-    : 0;
+  const endRow = startRow ? startRow + (dataResult?.rows.length ?? 0) - 1 : 0;
 
   return (
     <div className="lancedb-dataset-panel">
@@ -241,7 +211,7 @@ function DatasetPreview({
         </button>
         <span className="table-preview-title">{datasetName}</span>
         <span className="table-preview-row-count">
-          {dataLoading ? "..." : `${startRow}-${endRow} of ${datasetSchema?.rowCount ?? "?"}`}
+          {dataLoading ? "..." : `${startRow}-${endRow} of ${preview.fetched}${preview.complete ? "" : "+"}`}
         </span>
         <select
           className="table-preview-page-size"
@@ -254,33 +224,14 @@ function DatasetPreview({
         </select>
       </div>
 
-      {/* Column headers */}
-      {datasetSchema && (
-        <div className="table-preview-headers">
-          {datasetSchema.columnNames.map((col, i) => (
-            <div
-              key={col}
-              className="table-preview-column"
-            >
-              <div className="table-preview-column-header">
-                <span className="table-preview-column-name" title={col}>
-                  {col}
-                </span>
-                <small className="table-preview-column-type">
-                  {datasetSchema.columnTypes[i]}
-                </small>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
       {/* Data */}
       {dataError && (
         <div className="table-preview-error">{dataError}</div>
       )}
       {!dataLoading && dataResult && (
-        <ResultGrid result={dataResult} />
+        <ResultGrid result={dataResult} exportData={preview.source && preview.page ? {
+          source: preview.source, start: preview.page.start, complete: preview.complete,
+        } : undefined} />
       )}
       {dataLoading && !dataResult && (
         <div className="table-preview-loading">Loading dataset data...</div>

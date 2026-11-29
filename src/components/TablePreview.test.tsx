@@ -3,13 +3,24 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { TablePreview } from "./TablePreview";
 import type { ConnectionProfile, TableSchema, ResultColumn } from "../api/types";
 
-// Mock API
-vi.mock("../api/browse", () => ({
-  sqliteGetTablePageSorted: vi.fn(),
-  sqliteGetTotalRows: vi.fn(() => Promise.resolve(10)),
+import type { ResultSet } from "../api/types";
+import { capturedPreviewStatus, readCapturedPage, startCapturedPreview } from "../api/transfer";
+
+vi.mock("../api/transfer", async (original) => ({
+  ...await original<typeof import("../api/transfer")>(),
+  startCapturedPreview: vi.fn().mockResolvedValue(undefined),
+  capturedPreviewStatus: vi.fn(),
+  readCapturedPage: vi.fn(),
+  releaseCapture: vi.fn().mockResolvedValue(undefined),
 }));
 
-const browse = await import("../api/browse");
+function showResult(result: ResultSet) {
+  vi.mocked(capturedPreviewStatus).mockResolvedValue({
+    id: "operation", state: "completed", resultId: "result", fetchedRows: result.rows.length,
+    affectedRows: null, elapsedMs: 5, message: null,
+  });
+  vi.mocked(readCapturedPage).mockResolvedValue({ result, start: 0, nextOffset: null });
+}
 
 const mockProfile: ConnectionProfile = {
   id: "test-sqlite",
@@ -39,7 +50,7 @@ const mockResultColumns: ResultColumn[] = [
 
 describe("TablePreview", () => {
   it("renders loading state initially", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockImplementation(
+    vi.mocked(capturedPreviewStatus).mockImplementation(
       () => new Promise(() => {}) // never resolves
     );
     render(
@@ -49,7 +60,7 @@ describe("TablePreview", () => {
   });
 
   it("renders table data when loaded", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockResolvedValue({
+    showResult({
       columns: mockResultColumns,
       rows: [
         [{ type: "integer", value: 1 }, { type: "text", value: "Alice" }, { type: "text", value: "alice@example.com" }],
@@ -61,14 +72,13 @@ describe("TablePreview", () => {
       <TablePreview profile={mockProfile} tableSchema={mockSchema} onClose={() => {}} />
     );
     await waitFor(() => expect(screen.getByText("users")).toBeTruthy());
-    // Page 0, pageSize 50, total 10 → shows "1-10 of 10"
-    expect(screen.getByText("1-10 of 10")).toBeTruthy();
+    expect(await screen.findByText("1-2 of 2")).toBeTruthy();
     expect(screen.getByText("Alice")).toBeTruthy();
     expect(screen.getByText("Bob")).toBeTruthy();
   });
 
   it("renders error message when API fails", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockRejectedValue(
+    vi.mocked(startCapturedPreview).mockRejectedValueOnce(
       new Error("Table not found")
     );
     render(
@@ -78,7 +88,7 @@ describe("TablePreview", () => {
   });
 
   it("renders pagination controls", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockResolvedValue({
+    showResult({
       columns: mockResultColumns,
       rows: [
         [{ type: "integer", value: 1 }, { type: "text", value: "Alice" }, { type: "text", value: "a@b.com" }],
@@ -89,13 +99,13 @@ describe("TablePreview", () => {
     render(
       <TablePreview profile={mockProfile} tableSchema={mockSchema} onClose={() => {}} />
     );
-    await waitFor(() => expect(screen.getByText("1-10 of 10")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("1-2 of 2")).toBeTruthy());
     // Page size selector
-    expect(screen.getByRole("combobox")).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: "Rows per page" })).toBeTruthy();
   });
 
   it("shows PK indicator", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockResolvedValue({
+    showResult({
       columns: mockResultColumns,
       rows: [[{ type: "integer", value: 1 }, { type: "text", value: "Alice" }, { type: "null" } as const]],
       metadata: { rowCount: 1, elapsedMs: 5, operationId: null, notice: null },
@@ -111,7 +121,7 @@ describe("TablePreview", () => {
   });
 
   it("calls onClose when close button is clicked", async () => {
-    vi.mocked(browse.sqliteGetTablePageSorted).mockResolvedValue({
+    showResult({
       columns: mockResultColumns,
       rows: [],
       metadata: { rowCount: 0, elapsedMs: 0, operationId: null, notice: null },

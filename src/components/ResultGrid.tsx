@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ExportControls } from "./ExportControls";
+import type { ExportSource } from "../api/transfer";
+import { useEffect, useState, type ReactNode } from "react";
 import type { ResultValue, ResultSet } from "../api/types";
 
 interface ResultGridProps {
   result: ResultSet | null;
+  exportData?: { source: ExportSource; start: number; complete: boolean };
   renderRowActions?(row: ResultValue[]): ReactNode;
 }
 
@@ -19,18 +22,49 @@ function renderValue(value: ResultValue): string {
   return String(value.value);
 }
 
-function copyValue(value: ResultValue): void {
-  navigator.clipboard.writeText(value.type === "vector" ? JSON.stringify(value.value) : renderValue(value));
+function clipboardValue(value: ResultValue): string {
+  if (value.type === "vector") return JSON.stringify(value.value);
+  if (value.type === "binary") {
+    let bytes = "";
+    for (let index = 0; index < value.value.length; index += 8192) {
+      bytes += String.fromCharCode(...value.value.slice(index, index + 8192));
+    }
+    return btoa(bytes);
+  }
+  return renderValue(value);
 }
 
-export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    value: ResultValue | null;
-  } | null>(null);
-  const [highlighted, setHighlighted] = useState<{ row: number; col: number } | null>(null);
-  const gridRef = useRef<HTMLDivElement>(null);
+interface Cell { row: number; col: number }
+interface Selection { from: Cell; to: Cell }
+
+function bounds(selection: Selection) {
+  return {
+    rowStart: Math.min(selection.from.row, selection.to.row),
+    rowEnd: Math.max(selection.from.row, selection.to.row),
+    colStart: Math.min(selection.from.col, selection.to.col),
+    colEnd: Math.max(selection.from.col, selection.to.col),
+  };
+}
+
+function copySelection(result: ResultSet, selection: Selection): string {
+  const { rowStart, rowEnd, colStart, colEnd } = bounds(selection);
+  const field = (value: string) => /[\t\r\n"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+  const rows = [
+    result.columns.slice(colStart, colEnd + 1).map((column) => column.name),
+    ...result.rows.slice(rowStart, rowEnd + 1).map((row) => row.slice(colStart, colEnd + 1).map(clipboardValue)),
+  ];
+  return rows.map((row) => row.map(field).join("\t")).join("\n");
+}
+
+export function ResultGrid({ result, exportData, renderRowActions }: ResultGridProps) {
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; value: ResultValue } | null>(null);
+  const [highlighted, setHighlighted] = useState<Selection | null>(null);
+  const [copyError, setCopyError] = useState(false);
+  useEffect(() => { setHighlighted(null); setContextMenu(null); setCopyError(false); }, [result]);
+
+  function copy(text: string) {
+    void navigator.clipboard.writeText(text).then(() => setCopyError(false), () => setCopyError(true));
+  }
 
   // Close context menu on click outside
   useEffect(() => {
@@ -46,7 +80,8 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
   // Highlight on left click
   function handleCellClick(e: React.MouseEvent, rowIndex: number, columnIndex: number) {
     e.stopPropagation();
-    setHighlighted({ row: rowIndex, col: columnIndex });
+    const point = { row: rowIndex, col: columnIndex };
+    setHighlighted((previous) => ({ from: e.shiftKey && previous ? previous.from : point, to: point }));
   }
 
   function handleCellContextMenu(
@@ -56,14 +91,15 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
     value: ResultValue
   ) {
     e.preventDefault();
-    setHighlighted({ row: rowIndex, col: columnIndex });
+    const point = { row: rowIndex, col: columnIndex };
+    setHighlighted({ from: point, to: point });
     setContextMenu({ x: e.clientX, y: e.clientY, value });
   }
 
   function handleCopy(e: React.MouseEvent) {
     e.stopPropagation();
     if (contextMenu?.value) {
-      copyValue(contextMenu.value);
+      copy(clipboardValue(contextMenu.value));
     }
     setContextMenu(null);
   }
@@ -72,14 +108,20 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
     return <div className="result-empty">No results yet.</div>;
   }
 
+  const range = highlighted ? bounds(highlighted) : null;
   return (
-    <div
-      className="result-grid"
-      role="table"
-      ref={gridRef}
-      onClick={() => setHighlighted(null)}
-    >
+    <div className="result-surface">
+      <div className="result-toolbar">
+        <button disabled={!highlighted} onClick={() => highlighted && copy(copySelection(result, highlighted))}>
+          Copy selection
+        </button>
+        {exportData && <ExportControls source={exportData.source} complete={exportData.complete}
+          start={exportData.start} length={result.rows.length} headers={result.columns.map((column) => column.name)} />}
+        {copyError && <span role="alert">Could not copy the selection.</span>}
+      </div>
+      <div className="result-grid" role="table" onClick={() => setHighlighted(null)}>
       <div className="result-row result-header" role="row">
+        <div className="result-cell result-row-number" role="columnheader">Row</div>
         {result.columns.map((column, index) => (
           <div key={index} className="result-cell" role="columnheader">
             {column.name}
@@ -90,13 +132,22 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
       </div>
       {result.rows.map((row, rowIndex) => (
         <div key={rowIndex} className="result-row" role="row">
+          <div className="result-cell result-row-number" role="cell">
+            <button aria-label={`Select row ${rowIndex + 1}`} onClick={(event) => {
+              event.stopPropagation();
+              const start = { row: rowIndex, col: 0 };
+              setHighlighted((previous) => ({
+                from: { row: event.shiftKey && previous ? previous.from.row : start.row, col: 0 },
+                to: { row: rowIndex, col: result.columns.length - 1 },
+              }));
+            }}>{rowIndex + 1}</button>
+          </div>
           {row.map((value, columnIndex) => (
             <div
               key={columnIndex}
               className={`result-cell ${
-                highlighted &&
-                highlighted.row === rowIndex &&
-                highlighted.col === columnIndex
+                range && rowIndex >= range.rowStart && rowIndex <= range.rowEnd &&
+                columnIndex >= range.colStart && columnIndex <= range.colEnd
                   ? "result-cell-highlight"
                   : ""
               }`}
@@ -113,7 +164,7 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
           {renderRowActions && <div className="result-cell" role="cell">{renderRowActions(row)}</div>}
         </div>
       ))}
-      {contextMenu && contextMenu.value && (
+      {contextMenu && (
         <div
           className="result-context-menu"
           style={{
@@ -128,6 +179,7 @@ export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
           </button>
         </div>
       )}
+      </div>
     </div>
   );
 }

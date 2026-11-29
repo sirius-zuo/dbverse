@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import type { ConnectionProfile } from "../api/types";
-import { browseCatalogRows, describeCatalogObject, objectKey, type BrowsePage, type BrowseSpec, type ObjectDetail, type ObjectRef } from "../api/catalog";
+import { describeCatalogObject, objectKey, type BrowseSpec, type ObjectDetail, type ObjectRef } from "../api/catalog";
 import { extractApiError } from "../api/errors";
 import { CatalogDetails, RelatedRowActions } from "./CatalogDetails";
+import { useCapturedPreview } from "./useCapturedPreview";
 import { ResultGrid } from "./ResultGrid";
 
 interface Props {
@@ -31,8 +32,6 @@ function CatalogPreview({
   profile, object, password, onClose, initialFilters, onOpenRelated,
 }: Props & { onOpenRelated(spec: BrowseSpec): void }) {
   const [detail, setDetail] = useState<ObjectDetail | null>(null);
-  const [page, setPage] = useState<BrowsePage | null>(null);
-  const [reading, setReading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState<BrowseSpec["sort"]>([]);
@@ -52,26 +51,10 @@ function CatalogPreview({
     return () => { cancelled = true; };
   }, [profile, password, object]);
 
-  useEffect(() => {
-    if (!browsable) return;
-    let cancelled = false;
-    setReading(true);
-    setError(null);
-    browseCatalogRows(profile, password ?? null, { object, sort, filters }, offset, PAGE_SIZE)
-      .then((value) => {
-        if (!cancelled) {
-          setPage(value);
-          setReading(false);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setError(extractApiError(error, "Could not read table rows."));
-          setReading(false);
-        }
-      });
-    return () => { cancelled = true; };
-  }, [profile, password, object, browsable, sort, filters, offset]);
+  const request = useMemo(() => browsable ? { kind: "catalog" as const, request: { object, sort, filters } } : null,
+    [browsable, object, sort, filters]);
+  const preview = useCapturedPreview(profile, request, offset, PAGE_SIZE, password);
+  const { page, loading: reading } = preview;
 
   function applyFilter(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -83,7 +66,7 @@ function CatalogPreview({
     setOffset(0);
   }
 
-  const next = page?.nextOffset;
+  const next = page?.nextOffset ?? (page && preview.fetched > offset + PAGE_SIZE ? offset + PAGE_SIZE : null);
   const result = page?.result ?? null;
   const rowCount = result?.rows.length ?? 0;
   const foreignKeys = detail?.foreignKeys ?? [];
@@ -135,11 +118,13 @@ function CatalogPreview({
           </form>
         </div>
       )}
-      {error && <div className="table-preview-error" role="alert">{error}</div>}
+      {(error || preview.error) && <div className="table-preview-error" role="alert">{error ?? preview.error}</div>}
       {browsable && reading && <div className="table-preview-loading">Loading…</div>}
-      {browsable && !reading && !error && (
+      {browsable && !reading && !error && !preview.error && (
         <>
-          <ResultGrid result={result} renderRowActions={foreignKeys.length && result
+          <ResultGrid result={result} exportData={preview.source && page ? {
+            source: preview.source, start: page.start, complete: preview.complete,
+          } : undefined} renderRowActions={foreignKeys.length && result
             ? (row) => <RelatedRowActions columns={result.columns} row={row} keys={foreignKeys} onOpen={onOpenRelated} />
             : undefined} />
           <div className="table-preview-pagination">

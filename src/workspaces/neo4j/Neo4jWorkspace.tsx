@@ -1,3 +1,4 @@
+import { useResultCapture } from "../../components/useResultCapture";
 import { QueryLibrary } from "../../components/QueryLibrary";
 import { recordExecutedQuery } from "../../api/queryLibrary";
 import { useState, useEffect, useCallback } from "react";
@@ -18,6 +19,7 @@ function extractError(err: unknown): string {
 }
 
 export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props) {
+  const { owner, executeCaptured } = useResultCapture();
   const [cypher, setCypher] = useState("RETURN 1");
   const [result, setResult] = useState<Neo4jQueryResult | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -46,7 +48,9 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
         );
         if (!confirmed) return;
       }
-      const res = await neo4jExecuteQuery(profile, initialPassword || null, cypherToRun);
+      const res = await executeCaptured((owner) =>
+        neo4jExecuteQuery(profile, initialPassword || null, cypherToRun, owner));
+      if (!res) return;
       setResult(res);
       void recordExecutedQuery(profile.id, cypherToRun, true).catch(() => {});
       setConnStatus("ok");
@@ -57,7 +61,7 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
     } finally {
       setRunning(false);
     }
-  }, [profile, initialPassword]);
+  }, [profile, initialPassword, executeCaptured]);
 
   useEffect(() => {
     if (!pendingQuery) return;
@@ -94,7 +98,7 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
       />
       {message && <div className="error-banner">{message}</div>}
       <QueryLibrary profileId={profile.id} draft={cypher} onOpen={setCypher} />
-      <Neo4jResultView result={result} />
+      <Neo4jResultView result={result} captureOwner={owner} />
     </section>
   );
 }

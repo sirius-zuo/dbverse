@@ -258,6 +258,13 @@ impl SessionStore {
         Ok(operation.page(result, start, limit)?)
     }
 
+    pub(crate) fn captured_result(&self, id: Uuid, result: Uuid) -> Result<Arc<Operation>, SessionError> {
+        let session = self.session(id)?;
+        let current = session.current.lock().expect("current operation");
+        current.as_ref().filter(|operation| operation.status().result_id == Some(result))
+            .cloned().ok_or(SessionError::OperationMissing)
+    }
+
     pub(crate) async fn stop(&self, session: Uuid, operation: Uuid) -> Result<(), SessionError> {
         let session = self.session(session)?;
         let operation = session.operation(operation)?;

@@ -149,6 +149,8 @@ SQLite and PostgreSQL use one SQL session per open tab. Use **Stop** to request 
 
 Choose **Manual** transaction mode to run successive statements in one transaction. Use **Commit** or **Roll Back** when ready. Closing a tab with a pending transaction offers both actions and the option to stay in the tab.
 
+Use the row number to select a row, or Shift-click a second cell to select a range. **Copy selection** includes column headers. **Export results** saves the current page or the full captured result as CSV or JSON. Table previews keep the same captured rows and ordering as you page through or export them.
+
 ## Extending dbverse
 
 Adding a new database requires two things:

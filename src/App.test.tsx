@@ -63,7 +63,7 @@ describe("App", () => {
     render(<App />);
     await user.click(screen.getByText("SQLite"));
     await user.click(screen.getByRole("button", { name: "Open..." }));
-    await user.click(await screen.findByRole("button", { name: "First", exact: true }));
+    await user.click(await screen.findByRole("button", { name: "First" }));
     const getEditor = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "SQL editor" }))!;
     const firstEditor = getEditor();
     act(() => firstEditor.dispatch({ changes: { from: 0, to: firstEditor.state.doc.length, insert: "select 'first'" } }));
@@ -71,19 +71,19 @@ describe("App", () => {
     expect(startSql).toHaveBeenCalledWith("First", "select 'first'");
     act(() => firstEditor.dispatch({ selection: { anchor: 0, head: 6 } }));
     await user.click(screen.getByRole("button", { name: "Open..." }));
-    await user.click(screen.getByRole("button", { name: "Second", exact: true }));
+    await user.click(screen.getByRole("button", { name: "Second" }));
     const secondEditor = getEditor();
     act(() => secondEditor.dispatch({ changes: { from: 0, to: secondEditor.state.doc.length, insert: "select 'second'" } }));
     finish({ id: "operation", state: "completed", resultId: "result", elapsedMs: 3,
       fetchedRows: 1, affectedRows: null, message: null });
     expect(screen.queryByRole("cell", { name: "first result" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "First", exact: true }));
+    await user.click(screen.getByRole("button", { name: "First" }));
     expect(getEditor().state.doc.toString()).toBe("select 'first'");
     expect(getEditor().state.selection.main.to).toBe(6);
     expect(await screen.findByRole("cell", { name: "first result" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Close First" }));
     await user.click(screen.getByRole("button", { name: "Open..." }));
-    await user.click(screen.getByRole("button", { name: "First", exact: true }));
+    await user.click(screen.getByRole("button", { name: "First" }));
     expect(getEditor().state.doc.toString()).not.toBe("select 'first'");
   });
 
@@ -102,7 +102,7 @@ describe("App", () => {
       render(<App />);
       await user.click(screen.getByText("SQLite"));
       await user.click(screen.getByRole("button", { name: "Open..." }));
-      await user.click(await screen.findByRole("button", { name: "Pending changes", exact: true }));
+      await user.click(await screen.findByRole("button", { name: "Pending changes" }));
       const close = () => screen.getByRole("button", { name: "Close Pending changes" });
       await user.click(close());
       const first = await screen.findByRole("dialog", { name: "Close SQL tab" });

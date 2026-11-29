@@ -10,9 +10,10 @@ export interface LanceSearchRequest {
 }
 
 export function searchLanceDb(
-  request: LanceSearchRequest
+  request: LanceSearchRequest,
+  owner?: string,
 ): Promise<ResultSet> {
-  return invoke<ResultSet>("search_lancedb", { request });
+  return invoke<ResultSet>("search_lancedb", { request, ...(owner ? { owner } : {}) });
 }
 
 export interface LanceDbDatasetInfo {

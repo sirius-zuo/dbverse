@@ -42,7 +42,11 @@ export function SqlResultPanel({ query }: { query: ReturnType<typeof useSqlSessi
           {status.message && ` · ${status.message}`}
         </div>
       )}
-      <ResultGrid result={page?.result ?? null} />
+      <ResultGrid result={page?.result ?? null}
+        exportData={query.session && status?.resultId && page ? {
+          source: { kind: "session", owner: query.session, result: status.resultId },
+          start: page.start, complete: status.state === "completed",
+        } : undefined} />
       {page && (query.hasPrevious || query.hasNext) && (
         <div className="table-preview-pagination">
           <button disabled={!query.hasPrevious} onClick={query.previous}>Previous</button>

@@ -175,35 +175,14 @@ impl std::str::FromStr for FilterOp {
 /// Represents a single column filter: (column_name, operator, value)
 pub type ColumnFilter = (String, FilterOp, String);
 
-pub fn sqlite_get_table_page_sorted(
-    connection: &Connection,
-    table_name: &str,
-    offset: u64,
-    limit: u64,
-    sort_column: Option<&str>,
-    sort_direction: Option<&str>,
-    filters: &[ColumnFilter],
-    global_search: Option<&str>,
-) -> rusqlite::Result<ResultSet> {
-    // Validate table name by checking it exists in sqlite_master
-    let table_exists: Result<String, _> = connection.query_row(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        [table_name],
-        |row| row.get(0),
-    );
-    if table_exists.is_err() {
-        return Ok(ResultSet {
-            columns: vec![],
-            rows: vec![],
-            metadata: ResultMetadata {
-                row_count: 0,
-                elapsed_ms: None,
-                operation_id: None,
-                notice: Some(format!("Table '{}' not found", table_name)),
-            },
-        });
-    }
-
+pub(crate) fn sqlite_sorted_preview_sql(
+    connection: &Connection, table_name: &str, sort_column: Option<&str>, sort_direction: Option<&str>,
+    filters: &[ColumnFilter], global_search: Option<&str>,
+) -> rusqlite::Result<(String, Vec<rusqlite::types::Value>, Vec<TableColumn>)> {
+    connection.query_row(
+        "SELECT name FROM sqlite_schema WHERE type IN ('table','view') AND name=?1",
+        [table_name], |_| Ok(()),
+    )?;
     // Get actual column info for validation and type hints
     let escaped_table = table_name.replace('"', "\"\"");
     let pragma_columns: Vec<TableColumn> = {
@@ -235,7 +214,7 @@ pub fn sqlite_get_table_page_sorted(
     // Validate sort column
     let sort_clause = if let Some(sc) = sort_column {
         if column_names.iter().any(|c| c == sc) && matches!(sort_direction, Some("ASC" | "DESC")) {
-            format!(" ORDER BY \"{}\" {}", sc, sort_direction.unwrap())
+            format!(" ORDER BY {} {}", crate::catalog::quote_identifier(sc), sort_direction.unwrap())
         } else {
             String::new()
         }
@@ -253,7 +232,7 @@ pub fn sqlite_get_table_page_sorted(
         if !search.is_empty() && !text_columns.is_empty() {
             let mut search_conds: Vec<String> = Vec::new();
             for col in &text_columns {
-                search_conds.push(format!("\"{}\" LIKE ?", col));
+                search_conds.push(format!("{} LIKE ?", crate::catalog::quote_identifier(col)));
                 params.push(rusqlite::types::Value::Text(format!("%{}%", search).into()));
             }
             conditions.push(format!("({})", search_conds.join(" OR ")));
@@ -268,27 +247,27 @@ pub fn sqlite_get_table_page_sorted(
         let param_value = rusqlite::types::Value::Text(val.clone().into());
         match op {
             FilterOp::Contains => {
-                conditions.push(format!("\"{}\" LIKE ?", col));
+                conditions.push(format!("{} LIKE ?", crate::catalog::quote_identifier(col)));
                 params.push(rusqlite::types::Value::Text(format!("%{}%", val).into()));
             }
             FilterOp::Eq => {
-                conditions.push(format!("\"{}\" = ?", col));
+                conditions.push(format!("{} = ?", crate::catalog::quote_identifier(col)));
                 params.push(param_value);
             }
             FilterOp::Gt => {
-                conditions.push(format!("\"{}\" > ?", col));
+                conditions.push(format!("{} > ?", crate::catalog::quote_identifier(col)));
                 params.push(param_value);
             }
             FilterOp::Lt => {
-                conditions.push(format!("\"{}\" < ?", col));
+                conditions.push(format!("{} < ?", crate::catalog::quote_identifier(col)));
                 params.push(param_value);
             }
             FilterOp::Gte => {
-                conditions.push(format!("\"{}\" >= ?", col));
+                conditions.push(format!("{} >= ?", crate::catalog::quote_identifier(col)));
                 params.push(param_value);
             }
             FilterOp::Lte => {
-                conditions.push(format!("\"{}\" <= ?", col));
+                conditions.push(format!("{} <= ?", crate::catalog::quote_identifier(col)));
                 params.push(param_value);
             }
         }
@@ -299,7 +278,48 @@ pub fn sqlite_get_table_page_sorted(
         sql.push_str(&conditions.join(" AND "));
     }
 
-    sql.push_str(&sort_clause);
+    if sort_clause.is_empty() {
+        let keys: Vec<_> = pragma_columns.iter().filter(|column| column.is_primary_key)
+            .map(|column| crate::catalog::quote_identifier(&column.name)).collect();
+        if !keys.is_empty() { sql.push_str(&format!(" ORDER BY {}", keys.join(", "))); }
+    } else {
+        sql.push_str(&sort_clause);
+    }
+    Ok((sql, params, pragma_columns))
+}
+
+pub fn sqlite_get_table_page_sorted(
+    connection: &Connection,
+    table_name: &str,
+    offset: u64,
+    limit: u64,
+    sort_column: Option<&str>,
+    sort_direction: Option<&str>,
+    filters: &[ColumnFilter],
+    global_search: Option<&str>,
+) -> rusqlite::Result<ResultSet> {
+    // Validate table name by checking it exists in sqlite_master
+    let table_exists: Result<String, _> = connection.query_row(
+        "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name=?",
+        [table_name],
+        |row| row.get(0),
+    );
+    if table_exists.is_err() {
+        return Ok(ResultSet {
+            columns: vec![],
+            rows: vec![],
+            metadata: ResultMetadata {
+                row_count: 0,
+                elapsed_ms: None,
+                operation_id: None,
+                notice: Some(format!("Table '{}' not found", table_name)),
+            },
+        });
+    }
+
+    let (mut sql, mut params, pragma_columns) = sqlite_sorted_preview_sql(
+        connection, table_name, sort_column, sort_direction, filters, global_search,
+    )?;
     sql.push_str(" LIMIT ? OFFSET ?");
     params.push(rusqlite::types::Value::Integer(limit as i64));
     params.push(rusqlite::types::Value::Integer(offset as i64));

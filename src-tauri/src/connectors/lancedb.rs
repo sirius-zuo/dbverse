@@ -301,7 +301,7 @@ fn record_batches_to_result_set(
     }
 }
 
-fn arrow_value_to_result_value(array: &dyn Array, row_index: usize) -> Value {
+pub(crate) fn arrow_value_to_result_value(array: &dyn Array, row_index: usize) -> Value {
     if array.is_null(row_index) {
         return Value::Null;
     }
@@ -333,7 +333,7 @@ fn arrow_value_to_result_value(array: &dyn Array, row_index: usize) -> Value {
         }
         DataType::Int64 => {
             if let Some(arr) = array.as_any().downcast_ref::<Int64Array>() {
-                return Value::Integer(arr.value(row_index));
+                return Value::integer(arr.value(row_index));
             }
             Value::DatabaseSpecific(format!("{:?}", array.slice(row_index, 1)))
         }
@@ -345,7 +345,9 @@ fn arrow_value_to_result_value(array: &dyn Array, row_index: usize) -> Value {
         }
         DataType::UInt64 => {
             if let Some(arr) = array.as_any().downcast_ref::<UInt64Array>() {
-                return Value::Integer(arr.value(row_index) as i64);
+                let value = arr.value(row_index);
+                return i64::try_from(value).map(Value::integer)
+                    .unwrap_or_else(|_| Value::IntegerText(value.to_string()));
             }
             Value::DatabaseSpecific(format!("{:?}", array.slice(row_index, 1)))
         }

@@ -5,9 +5,10 @@ import { Neo4jGraphView } from "./Neo4jGraphView";
 
 interface Props {
   result: Neo4jQueryResult | null;
+  captureOwner?: string | null;
 }
 
-export function Neo4jResultView({ result }: Props) {
+export function Neo4jResultView({ result, captureOwner }: Props) {
   const [tab, setTab] = useState<"table" | "graph">("table");
 
   useEffect(() => {
@@ -38,7 +39,10 @@ export function Neo4jResultView({ result }: Props) {
         </button>
       </div>
       {tab === "table" && (
-        hasRows ? <ResultGrid result={result.table} /> : <div className="result-empty">No rows</div>
+        hasRows ? <ResultGrid result={result.table} exportData={captureOwner && result.table.metadata.operationId ? {
+          source: { kind: "capture", owner: captureOwner, result: result.table.metadata.operationId },
+          start: 0, complete: true,
+        } : undefined} /> : <div className="result-empty">No rows</div>
       )}
       {tab === "graph" && (
         hasGraph ? <Neo4jGraphView graph={result.graph} /> : <div className="neo4j-graph-empty">No graph data</div>

@@ -5,8 +5,9 @@ export function neo4jExecuteQuery(
   profile: ConnectionProfile,
   password: string | null,
   cypher: string,
+  owner?: string,
 ): Promise<Neo4jQueryResult> {
-  return invoke("neo4j_execute_query", { profile, password, cypher });
+  return invoke("neo4j_execute_query", { profile, password, cypher, ...(owner ? { owner } : {}) });
 }
 
 export function neo4jListLabels(

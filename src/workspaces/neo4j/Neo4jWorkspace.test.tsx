@@ -78,7 +78,7 @@ describe("Neo4jWorkspace", () => {
       />
     );
     await waitFor(() =>
-      expect(neo4jExecuteQuery).toHaveBeenCalledWith(profile, "pw", "MATCH (n:Person) RETURN n LIMIT 50")
+      expect(neo4jExecuteQuery).toHaveBeenCalledWith(profile, "pw", "MATCH (n:Person) RETURN n LIMIT 50", expect.any(String))
     );
   });
 });
