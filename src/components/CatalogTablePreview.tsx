@@ -5,31 +5,33 @@ import { extractApiError } from "../api/errors";
 import { CatalogDetails, RelatedRowActions } from "./CatalogDetails";
 import { useCapturedPreview } from "./useCapturedPreview";
 import { ResultGrid } from "./ResultGrid";
+import { TableWriteControls, type TableEditContext } from "./TableWriteControls";
 
 interface Props {
   profile: ConnectionProfile;
   object: ObjectRef;
   password?: string;
+  edits?: TableEditContext;
   onClose(): void;
   initialFilters?: BrowseSpec["filters"];
 }
 
 const PAGE_SIZE = 100;
 
-export function CatalogTablePreview({ profile, object, password, onClose, initialFilters }: Props) {
+export function CatalogTablePreview({ profile, object, password, onClose, initialFilters, edits }: Props) {
   const [related, setRelated] = useState<BrowseSpec | null>(null);
   if (related) {
     return (
       <CatalogTablePreview key={objectKey(related.object)} profile={profile} object={related.object}
-        password={password} initialFilters={related.filters} onClose={() => setRelated(null)} />
+        password={password} edits={edits} initialFilters={related.filters} onClose={() => setRelated(null)} />
     );
   }
   return <CatalogPreview profile={profile} object={object} password={password}
-    initialFilters={initialFilters} onClose={onClose} onOpenRelated={setRelated} />;
+    edits={edits} initialFilters={initialFilters} onClose={onClose} onOpenRelated={setRelated} />;
 }
 
 function CatalogPreview({
-  profile, object, password, onClose, initialFilters, onOpenRelated,
+  profile, object, password, onClose, initialFilters, onOpenRelated, edits,
 }: Props & { onOpenRelated(spec: BrowseSpec): void }) {
   const [detail, setDetail] = useState<ObjectDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -53,7 +55,7 @@ function CatalogPreview({
 
   const request = useMemo(() => browsable ? { kind: "catalog" as const, request: { object, sort, filters } } : null,
     [browsable, object, sort, filters]);
-  const preview = useCapturedPreview(profile, request, offset, PAGE_SIZE, password);
+  const preview = useCapturedPreview(profile, request, offset, PAGE_SIZE, password, edits?.phase);
   const { page, loading: reading } = preview;
 
   function applyFilter(event: FormEvent<HTMLFormElement>) {
@@ -79,6 +81,8 @@ function CatalogPreview({
           <button className="table-preview-close" onClick={onClose} aria-label="Close preview">✕</button>}
       </div>
       <CatalogDetails detail={detail} />
+      {detail && <TableWriteControls profile={profile} object={object} detail={detail} password={password}
+        result={result} edits={edits} refresh={() => { setOffset(0); preview.refresh(); }} />}
       {browsable && detail && (
         <div className="table-preview-toolbar">
           <label>

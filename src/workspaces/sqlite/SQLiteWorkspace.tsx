@@ -70,6 +70,7 @@ export function SQLiteWorkspace({ profile, tabId = profile.id, selectedTable, on
           key={tableSchema.name}
           profile={profile}
           tableSchema={tableSchema}
+          edits={{ apply: query.applyEdits, phase: query.transaction.phase, enabled: !!query.session }}
           onClose={onTablePreviewClose}
         />
       )}

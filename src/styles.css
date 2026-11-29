@@ -880,6 +880,40 @@ button:focus, input:focus, textarea:focus, select:focus { outline: none; }
   padding: 8px;
 }
 
+.table-write-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px;
+}
+.table-write-controls > div, .csv-import-dialog {
+  flex-basis: 100%;
+}
+.row-edit-panel, .csv-import-dialog {
+  background: var(--bg-overlay);
+  padding: 10px;
+  max-height: 420px;
+  overflow: auto;
+}
+.row-edit-fields, .csv-import-header, .csv-import-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.row-edit-fields label, .csv-import-mapping {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.csv-import-preview table {
+  margin-block: 6px;
+}
+.csv-import-preview td, .csv-import-preview th {
+  padding: 3px 8px;
+  text-align: left;
+}
+
 .neo4j-result-view {
   display: flex;
   flex-direction: column;

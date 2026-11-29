@@ -212,6 +212,10 @@ impl Operation {
         Ok(())
     }
 
+    pub(crate) fn set_progress(&self, rows: usize) {
+        self.record.lock().expect("operation record").status.fetched_rows = rows;
+    }
+
     pub(crate) fn finish(
         &self,
         state: OperationState,

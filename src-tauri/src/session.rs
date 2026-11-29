@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
+    catalog::ObjectRef,
     connectors::{
         postgres::{explain_read, open_postgres, postgres_columns, postgres_row, ExplainError, PlanNode, PostgresCancel, PostgresDriver},
         sqlite::SqliteConnector,
@@ -21,6 +22,7 @@ use crate::{
     operation::{Operation, OperationState, OperationStatus, ResultPage, SpoolError},
     query_safety::{classify_sql, StatementSafety},
     result_model::{ResultColumn, ValueType},
+    row_edits::{self, RowChange},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +43,8 @@ pub(crate) enum SessionError {
     TransactionUnknown,
     #[error("Transaction command failed: {0}")]
     Transaction(String),
+    #[error(transparent)]
+    RowEdit(#[from] row_edits::RowEditError),
     #[error("Could not open the connection: {0}")]
     Open(String),
     #[error(transparent)]
@@ -110,6 +114,7 @@ struct Work {
 enum Request {
     Run(Work),
     Explain(String, oneshot::Sender<Result<PlanNode, SessionError>>),
+    ApplyEdits(ObjectRef, Vec<RowChange>, oneshot::Sender<Result<u64, SessionError>>),
     Control(
         Control,
         oneshot::Sender<Result<TransactionState, SessionError>>,
@@ -309,6 +314,15 @@ impl SessionStore {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
+    pub(crate) async fn apply_edits(
+        &self, id: Uuid, object: ObjectRef, changes: Vec<RowChange>,
+    ) -> Result<u64, SessionError> {
+        let session = self.session(id)?;
+        let (send, receive) = oneshot::channel();
+        let _guard = session.enqueue_control(Request::ApplyEdits(object, changes, send))?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
     async fn control(&self, id: Uuid, control: Control) -> Result<TransactionState, SessionError> {
         let session = self.session(id)?;
         let (send, receive) = oneshot::channel();
@@ -418,7 +432,7 @@ fn finish(operation: &Operation, result: Result<Option<u64>, QueryError>, may_wr
     }
 }
 
-fn pg_connection_lost(error: &tokio_postgres::Error) -> bool {
+pub(crate) fn pg_connection_lost(error: &tokio_postgres::Error) -> bool {
     error.is_closed()
         || error
             .code()
@@ -441,6 +455,11 @@ fn sqlite_worker(
                 finish(&work.operation, result, false);
             }
             Request::Explain(_, reply) => { let _ = reply.send(Err(SessionError::Unsupported)); }
+            Request::ApplyEdits(object, changes, reply) => {
+                let result = apply_sqlite_edits(&connection, &tx, &object, changes);
+                set_phase(&tx, sqlite_phase(&connection));
+                let _ = reply.send(result);
+            }
             Request::Control(control, reply) => {
                 let decision = transaction_command(&tx, control);
                 let result = decision.and_then(|action| {
@@ -453,6 +472,41 @@ fn sqlite_worker(
                 });
                 let _ = reply.send(result);
             }
+        }
+    }
+}
+
+fn apply_sqlite_edits(
+    conn: &rusqlite::Connection, tx: &SharedTransaction, object: &ObjectRef, changes: Vec<RowChange>,
+) -> Result<u64, SessionError> {
+    if changes.is_empty() { return Ok(0); }
+    let nested = !conn.is_autocommit();
+    let manual = tx.lock().expect("transaction").mode == TransactionMode::Manual;
+    let control = |sql| conn.execute_batch(sql).map_err(|error| SessionError::Transaction(error.to_string()));
+    if nested { control("SAVEPOINT dbverse_row_edits")?; } else { control("BEGIN IMMEDIATE")?; }
+    let result = row_edits::apply_sqlite(conn, object, changes);
+    match result {
+        Ok(applied) => {
+            if nested {
+                control("RELEASE dbverse_row_edits")?;
+            } else if !manual {
+                if let Err(error) = control("COMMIT") {
+                    if !conn.is_autocommit() { control("ROLLBACK")?; }
+                    return Err(error);
+                }
+            }
+            Ok(applied)
+        }
+        Err(error) => {
+            if nested && conn.is_autocommit() {
+                return Err(SessionError::Transaction(format!("{error}. SQLite rolled back the entire transaction.")));
+            }
+            if nested {
+                control("ROLLBACK TO dbverse_row_edits; RELEASE dbverse_row_edits")?;
+            } else if !conn.is_autocommit() {
+                control("ROLLBACK")?;
+            }
+            Err(error.into())
         }
     }
 }
@@ -595,6 +649,9 @@ async fn postgres_worker(
                 }
                 let _ = reply.send(result.map_err(|error| SessionError::Transaction(error.to_string())));
             }
+            Request::ApplyEdits(object, changes, reply) => {
+                let _ = reply.send(apply_pg_edits(&client, &tx, &object, changes).await);
+            }
             Request::Control(control, reply) => {
                 let result = match transaction_command(&tx, control) {
                     Ok(Some(action)) => postgres_finish(&client, &tx, action).await,
@@ -604,6 +661,55 @@ async fn postgres_worker(
                 let _ = reply.send(result);
             }
         }
+    }
+}
+
+async fn apply_pg_edits(
+    client: &tokio_postgres::Client, tx: &SharedTransaction, object: &ObjectRef, changes: Vec<RowChange>,
+) -> Result<u64, SessionError> {
+    if changes.is_empty() { return Ok(0); }
+    let state = *tx.lock().expect("transaction");
+    let nested = match state.phase {
+        TransactionPhase::Idle => false,
+        TransactionPhase::Pending => true,
+        TransactionPhase::Failed => return Err(SessionError::TransactionFailed),
+        TransactionPhase::Unknown => return Err(SessionError::TransactionUnknown),
+    };
+    let start = if nested { "SAVEPOINT dbverse_row_edits" } else { "BEGIN" };
+    if let Err(error) = client.batch_execute(start).await {
+        return Err(pg_edit_control_error(tx, error, nested));
+    }
+    match row_edits::apply_pg(client, object, changes).await {
+        Ok(applied) => {
+            if nested {
+                client.batch_execute("RELEASE dbverse_row_edits").await
+                    .map_err(|error| pg_edit_control_error(tx, error, true))?;
+            } else if state.mode == TransactionMode::Manual {
+                set_phase(tx, TransactionPhase::Pending);
+            } else {
+                postgres_finish(client, tx, TransactionAction::Commit).await?;
+            }
+            Ok(applied)
+        }
+        Err(error) => {
+            if nested {
+                client.batch_execute("ROLLBACK TO dbverse_row_edits; RELEASE dbverse_row_edits").await
+                    .map_err(|error| pg_edit_control_error(tx, error, true))?;
+            } else {
+                postgres_finish(client, tx, TransactionAction::Rollback).await?;
+            }
+            Err(error.into())
+        }
+    }
+}
+
+fn pg_edit_control_error(tx: &SharedTransaction, error: tokio_postgres::Error, nested: bool) -> SessionError {
+    if pg_connection_lost(&error) {
+        set_phase(tx, TransactionPhase::Unknown);
+        SessionError::TransactionUnknown
+    } else {
+        if nested { set_phase(tx, TransactionPhase::Failed); }
+        row_edits::RowEditError::Postgres(error).into()
     }
 }
 

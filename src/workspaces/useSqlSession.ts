@@ -3,11 +3,13 @@ import { extractApiError } from "../api/errors";
 import { recordExecutedQuery } from "../api/queryLibrary";
 import {
   closeSqlSession, isTerminal, openSqlSession, pollOperation, readPage, startSql, stopOperation,
-  finishTransaction, sessionTransaction, setTransactionMode,
+  finishTransaction, sessionTransaction, setTransactionMode, applyRowEdits,
   type OperationStatus, type ResultPage, type TransactionAction, type TransactionMode, type TransactionState,
 } from "../api/session";
 import { classifyStatement } from "../api/tauri";
 import type { ConnectionProfile } from "../api/types";
+import type { ObjectRef } from "../api/catalog";
+import type { RowChange } from "../components/RowEditPanel";
 
 const PAGE_SIZE = 100;
 
@@ -171,9 +173,28 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
   const next = page && status && (page.nextOffset ?? (
     status.fetchedRows > page.start + page.result.rows.length ? page.start + page.result.rows.length : null
   ));
+  async function applyEdits(object: ObjectRef, changes: RowChange[]) {
+    if (!session || submitting.current) throw new Error("Wait for the current SQL operation to finish.");
+    const id = session;
+    const version = generation.current;
+    submitting.current = true;
+    setWorking(true);
+    try {
+      return await applyRowEdits(id, object, changes);
+    } catch (failure) {
+      throw new Error(extractApiError(failure, "Could not apply row changes."));
+    } finally {
+      const updated = await sessionTransaction(id).catch(() => null);
+      if (version === generation.current) {
+        if (updated) setTransaction(updated);
+        submitting.current = false;
+        setWorking(false);
+      }
+    }
+  }
   return {
     session, opening, working, active: !!active, error, status, page, run, stop,
-    transaction,
+    transaction, applyEdits,
     setMode: (mode: TransactionMode) => updateTransaction((id) => setTransactionMode(id, mode)),
     finish: (action: TransactionAction) => updateTransaction((id) => finishTransaction(id, action)),
     hasPrevious: offset > 0,

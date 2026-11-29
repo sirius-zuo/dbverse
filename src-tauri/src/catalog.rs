@@ -36,6 +36,8 @@ pub(crate) struct ObjectDetail {
     pub indexes: Vec<ObjectDefinition>,
     pub triggers: Vec<ObjectDefinition>,
     pub foreign_keys: Vec<ForeignKey>,
+    pub editable: bool,
+    pub identity_columns: Vec<String>,
 }
 
 impl ObjectDetail {
@@ -46,6 +48,8 @@ impl ObjectDetail {
             indexes: Vec::new(),
             triggers: Vec::new(),
             foreign_keys: Vec::new(),
+            editable: false,
+            identity_columns: Vec::new(),
         }
     }
 }
@@ -53,11 +57,15 @@ impl ObjectDetail {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ColumnDetail {
-    name: String,
-    database_type: String,
-    nullable: bool,
-    default_expression: Option<String>,
+    pub name: String,
+    pub database_type: String,
+    pub nullable: bool,
+    pub default_expression: Option<String>,
     primary_key_position: Option<i64>,
+    pub writable: bool,
+    pub generated: bool,
+    #[serde(skip)]
+    pub binding_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,7 +188,7 @@ pub(crate) fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-fn pg_qualified(object: &ObjectRef) -> Result<String, CatalogError> {
+pub(crate) fn pg_qualified(object: &ObjectRef) -> Result<String, CatalogError> {
     let schema = object.schema.as_deref().ok_or(CatalogError::Inaccessible)?;
     Ok(format!(
         "{}.{}",
@@ -280,11 +288,13 @@ pub(crate) async fn describe_pg_object(
         _ => {}
     }
     let (oid, kind) = pg_relation(client, object).await?;
+    let editable = object.kind == ObjectKind::Table && matches!(kind as u8, b'r' | b'p');
     let rows = client
         .query(
             r#"
         SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
-               pg_get_expr(d.adbin, d.adrelid), p.position, a.attidentity, a.attgenerated
+               pg_get_expr(d.adbin, d.adrelid), p.position, a.attidentity, a.attgenerated,
+               format_type(a.atttypid, NULL)
         FROM pg_attribute a
         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
         LEFT JOIN LATERAL (
@@ -300,15 +310,18 @@ pub(crate) async fn describe_pg_object(
     let mut columns = Vec::with_capacity(rows.len());
     let mut definitions = Vec::with_capacity(rows.len());
     for row in rows {
+        let identity: i8 = row.get(5);
+        let generated: i8 = row.get(6);
         let column = ColumnDetail {
             name: row.get(0),
             database_type: row.get(1),
             nullable: row.get(2),
             default_expression: row.get(3),
             primary_key_position: row.get(4),
+            writable: editable && identity == 0 && generated == 0,
+            generated: identity != 0 || generated != 0,
+            binding_type: row.get(7),
         };
-        let identity: i8 = row.get(5);
-        let generated: i8 = row.get(6);
         let mut ddl = format!(
             "{} {}",
             quote_identifier(&column.name),
@@ -339,6 +352,19 @@ pub(crate) async fn describe_pg_object(
         definitions.push(ddl);
         columns.push(column);
     }
+    let identity_columns = if editable {
+        client.query_opt(
+            r#"
+            SELECT array_agg(a.attname::text ORDER BY k.pos)
+            FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(num,pos)
+            LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
+            WHERE i.indrelid=$1 AND i.indisunique AND i.indisvalid AND i.indimmediate
+              AND i.indpred IS NULL AND i.indexprs IS NULL AND k.pos <= i.indnkeyatts
+            GROUP BY i.indexrelid, i.indisprimary HAVING bool_and(coalesce(a.attnotnull,false))
+            ORDER BY i.indisprimary DESC, count(*), i.indexrelid LIMIT 1
+            "#, &[&oid],
+        ).await?.map(|row| row.get(0)).unwrap_or_default()
+    } else { Vec::new() };
     let indexes = client
         .query(
             r#"
@@ -417,10 +443,12 @@ pub(crate) async fn describe_pg_object(
         indexes,
         triggers: Vec::new(),
         foreign_keys,
+        editable,
+        identity_columns,
     })
 }
 
-fn sql_filter_text(value: &Value) -> Result<Option<String>, CatalogError> {
+pub(crate) fn sql_filter_text(value: &Value) -> Result<Option<String>, CatalogError> {
     Ok(match value {
         Value::Null => None,
         Value::Text(value)
@@ -534,14 +562,18 @@ pub(crate) fn describe_sqlite_table(
 
     let ddl = connection
         .query_row(
-            "SELECT sql FROM sqlite_schema WHERE name=?1 AND type IN ('table','view')",
+            "SELECT sql FROM main.sqlite_schema WHERE name=?1 AND type IN ('table','view')",
             [name],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
         .flatten();
+    let editable = connection.query_row(
+        "SELECT type='table' AND substr(name,1,7)<>'sqlite_' FROM pragma_table_list WHERE schema='main' AND name=?1",
+        [name], |row| row.get::<_, bool>(0),
+    ).optional()?.unwrap_or(false);
     let mut trigger_statement = connection.prepare(
-        "SELECT name, sql FROM sqlite_schema WHERE tbl_name=?1 AND type='trigger' ORDER BY name",
+        "SELECT name, sql FROM main.sqlite_schema WHERE tbl_name=?1 AND type='trigger' ORDER BY name",
     )?;
     let triggers = trigger_statement
         .query_map([name], |row| {
@@ -552,22 +584,60 @@ pub(crate) fn describe_sqlite_table(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut column_statement = connection.prepare(
-        "SELECT name, type, [notnull], dflt_value, pk FROM pragma_table_xinfo(?1) ORDER BY cid",
+        "SELECT name, type, [notnull], dflt_value, pk, hidden FROM pragma_table_xinfo(?1,'main') ORDER BY cid",
     )?;
-    let columns = column_statement
+    let mut columns = column_statement
         .query_map([name], |row| {
             let pk: i64 = row.get(4)?;
+            let database_type: String = row.get(1)?;
+            let hidden: i64 = row.get(5)?;
             Ok(ColumnDetail {
                 name: row.get(0)?,
-                database_type: row.get(1)?,
+                database_type: database_type.clone(),
                 nullable: !row.get::<_, bool>(2)?,
                 default_expression: row.get(3)?,
                 primary_key_position: (pk > 0).then_some(pk),
+                writable: editable && hidden == 0,
+                generated: hidden != 0,
+                binding_type: database_type,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut identity_columns = Vec::new();
+    if editable {
+        let mut indexes = connection.prepare(
+            "SELECT name, origin FROM pragma_index_list(?1,'main')
+             WHERE [unique]=1 AND partial=0 ORDER BY origin='pk' DESC, seq",
+        )?;
+        let indexes = indexes.query_map([name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_primary_index = indexes.iter().any(|(_, origin)| origin == "pk");
+        if !has_primary_index {
+            if let Some(rowid) = columns.iter_mut().find(|column|
+                column.primary_key_position == Some(1) && column.database_type.eq_ignore_ascii_case("INTEGER")) {
+                rowid.nullable = false;
+                rowid.writable = false;
+                rowid.generated = true;
+                identity_columns.push(rowid.name.clone());
+            }
+        }
+        if identity_columns.is_empty() {
+            let mut statement = connection.prepare(
+                "SELECT name FROM pragma_index_xinfo(?1,'main') WHERE key=1 ORDER BY seqno",
+            )?;
+            for (index, _) in indexes {
+                let key = statement.query_map([index], |row| row.get::<_, Option<String>>(0))?
+                    .collect::<rusqlite::Result<Option<Vec<_>>>>()?;
+                if let Some(key) = key.filter(|key| !key.is_empty() && key.iter().all(|name|
+                    columns.iter().any(|column| column.name == *name && !column.nullable))) {
+                    identity_columns = key;
+                    break;
+                }
+            }
+        }
+    }
     let mut fk_statement = connection.prepare(
-        "SELECT id, seq, [table], [from], [to] FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+        "SELECT id, seq, [table], [from], [to] FROM pragma_foreign_key_list(?1,'main') ORDER BY id, seq",
     )?;
     let mut keys = BTreeMap::new();
     let rows = fk_statement.query_map([name], |row| {
@@ -610,6 +680,8 @@ pub(crate) fn describe_sqlite_table(
         indexes: Vec::new(),
         triggers,
         foreign_keys: keys.into_values().collect(),
+        editable,
+        identity_columns,
     })
 }
 

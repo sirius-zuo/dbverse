@@ -6,7 +6,9 @@ import type { ConnectionProfile } from "../api/types";
 
 export function useCapturedPreview(
   profile: ConnectionProfile, request: PreviewRequest | null, start: number, limit: number, password?: string,
+  transactionPhase?: string,
 ) {
+  const [revision, setRevision] = useState(0);
   const [owner, setOwner] = useState<string | null>(null);
   const [status, setStatus] = useState<OperationStatus | null>(null);
   const [page, setPage] = useState<ResultPage | null>(null);
@@ -47,7 +49,7 @@ export function useCapturedPreview(
       clearTimeout(timer);
       void releaseCapture(id).catch(() => {});
     };
-  }, [profile, request, password]);
+  }, [profile, request, password, revision, transactionPhase]);
 
   const resultId = status?.resultId;
   const ready = !!status && (status.state === "completed" || status.fetchedRows >= start + limit);
@@ -64,7 +66,7 @@ export function useCapturedPreview(
 
   const currentPage = page?.start === start ? page : null;
   const source: ExportSource | null = owner && resultId ? { kind: "capture", owner, result: resultId } : null;
-  return { page: currentPage, source, error,
+  return { page: currentPage, source, error, refresh: () => setRevision((value) => value + 1),
     loading: !!request && !error && !currentPage,
     complete: status?.state === "completed",
     fetched: status?.fetchedRows ?? 0,

@@ -147,6 +147,8 @@ SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you swit
 
 SQLite and PostgreSQL use one SQL session per open tab. Use **Stop** to request database-side cancellation or **More** to read the next page of the original query result. The result status shows elapsed time and the number of rows fetched or affected.
 
+Open a writable table preview to stage and review inserts, updates, or deletes. Updates and deletes require a declared primary or non-null unique key. In manual mode, applied changes remain pending until you commit. Use **Import CSV** to preview a file, map fields, and confirm an import in a separate transaction.
+
 Choose **Manual** transaction mode to run successive statements in one transaction. Use **Commit** or **Roll Back** when ready. Closing a tab with a pending transaction offers both actions and the option to stay in the tab.
 
 Use the row number to select a row, or Shift-click a second cell to select a range. **Copy selection** includes column headers. **Export results** saves the current page or the full captured result as CSV or JSON. Table previews keep the same captured rows and ordering as you page through or export them.

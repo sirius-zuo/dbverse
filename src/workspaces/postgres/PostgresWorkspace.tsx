@@ -74,6 +74,7 @@ export function PostgresWorkspace({ profile, tabId = profile.id, initialPassword
           profile={profile}
           object={selectedTable}
           password={initialPassword}
+          edits={{ apply: query.applyEdits, phase: query.transaction.phase, enabled: !!query.session }}
           onClose={onTablePreviewClose}
         />
       )}

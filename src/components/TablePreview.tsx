@@ -4,11 +4,13 @@ import { useCapturedPreview } from "./useCapturedPreview";
 import { ResultGrid } from "./ResultGrid";
 import { CatalogTablePreview } from "./CatalogTablePreview";
 import { CatalogDetails, RelatedRowActions } from "./CatalogDetails";
-import { describeCatalogObject, objectKey, type BrowseSpec, type ObjectDetail } from "../api/catalog";
+import { describeCatalogObject, objectKey, type BrowseSpec, type ObjectDetail, type ObjectRef } from "../api/catalog";
+import { TableWriteControls, type TableEditContext } from "./TableWriteControls";
 
 interface TablePreviewProps {
   profile: ConnectionProfile;
   tableSchema: TableSchema;
+  edits?: TableEditContext;
   onClose(): void;
 }
 
@@ -17,6 +19,7 @@ const PAGE_SIZES = [25, 50, 100];
 export function TablePreview({
   profile,
   tableSchema,
+  edits,
   onClose,
 }: TablePreviewProps) {
   const path =
@@ -31,15 +34,16 @@ export function TablePreview({
   const [debouncedSearch, setDebouncedSearch] = useState("");
 
   const [detail, setDetail] = useState<ObjectDetail | null>(null);
+  const object = useMemo<ObjectRef>(() => ({
+    catalog: "main", schema: null, name: tableSchema.name, kind: "table", identity: null,
+  }), [tableSchema.name]);
   const [related, setRelated] = useState<BrowseSpec | null>(null);
   useEffect(() => {
     let cancelled = false;
     setDetail(null);
-    describeCatalogObject(profile, null, {
-      catalog: "main", schema: null, name: tableSchema.name, kind: "table", identity: null,
-    }).then((value) => { if (!cancelled) setDetail(value); }).catch(() => {});
+    describeCatalogObject(profile, null, object).then((value) => { if (!cancelled) setDetail(value); }).catch(() => {});
     return () => { cancelled = true; };
-  }, [profile, tableSchema.name]);
+  }, [profile, object]);
 
   // Debounce global search
   const searchRef = useRef(globalSearch);
@@ -59,7 +63,7 @@ export function TablePreview({
     filters: filters.map((filter) => [filter.column, filter.op, filter.value] as [string, ColumnFilter["op"], string]),
     globalSearch: debouncedSearch || null,
   }), [tableSchema.name, sort, filters, debouncedSearch]);
-  const preview = useCapturedPreview(profile, request, page * pageSize, pageSize);
+  const preview = useCapturedPreview(profile, request, page * pageSize, pageSize, undefined, edits?.phase);
   const resultSet = preview.page?.result ?? null;
   const loading = preview.loading;
   const error = preview.error;
@@ -102,14 +106,14 @@ export function TablePreview({
   const startRow = resultSet?.rows.length ? page * pageSize + 1 : 0;
   const endRow = startRow ? startRow + (resultSet?.rows.length ?? 0) - 1 : 0;
 
-  if (loading && !resultSet) {
+  if (loading && !resultSet && !detail) {
     return <div className="table-preview-loading">Loading table data...</div>;
   }
 
   const foreignKeys = detail?.foreignKeys ?? [];
   if (related) {
     return <CatalogTablePreview key={objectKey(related.object)} profile={profile} object={related.object}
-      initialFilters={related.filters} onClose={() => setRelated(null)} />;
+      edits={edits} initialFilters={related.filters} onClose={() => setRelated(null)} />;
   }
 
   return (
@@ -144,6 +148,8 @@ export function TablePreview({
       </div>
 
       <CatalogDetails detail={detail} />
+      {detail && <TableWriteControls profile={profile} object={object} detail={detail} result={resultSet}
+        edits={edits} refresh={() => { setPage(0); preview.refresh(); }} />}
 
       {/* Column headers with sort/filter */}
       <div className="table-preview-headers">
@@ -163,6 +169,7 @@ export function TablePreview({
       {error && (
         <div className="table-preview-error">{error}</div>
       )}
+      {loading && <div className="table-preview-loading">Loading table data...</div>}
       {resultSet && (
         <ResultGrid result={resultSet} exportData={preview.source && preview.page ? {
           source: preview.source, start: preview.page.start, complete: preview.complete,

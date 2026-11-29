@@ -13,6 +13,8 @@ mod session;
 pub mod query_safety;
 pub mod redis_model;
 pub mod result_model;
+mod row_edits;
+mod csv_import;
 pub mod sqlite_schema;
 mod transport;
 #[cfg(test)]
@@ -275,6 +277,16 @@ async fn finish_transaction(
 }
 
 #[tauri::command]
+async fn apply_row_edits(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    object: catalog::ObjectRef,
+    changes: Vec<row_edits::RowChange>,
+) -> Result<u64, AppRuntimeError> {
+    store.apply_edits(session, object, changes).await.map_err(session_error)
+}
+
+#[tauri::command]
 async fn explain_read(
     store: tauri::State<'_, session::SessionStore>,
     session: uuid::Uuid,
@@ -433,6 +445,48 @@ async fn captured_preview_page(
 #[tauri::command]
 fn release_capture(captures: tauri::State<'_, export::CaptureStore>, owner: uuid::Uuid) {
     captures.release(owner);
+}
+
+#[tauri::command]
+async fn choose_csv_source() -> Option<std::path::PathBuf> {
+    rfd::AsyncFileDialog::new().set_title("Import CSV").add_filter("CSV", &["csv"])
+        .pick_file().await.map(|file| file.path().to_path_buf())
+}
+
+#[tauri::command]
+async fn preview_csv(
+    path: std::path::PathBuf, options: csv_import::CsvOptions,
+) -> Result<csv_import::CsvPreview, AppRuntimeError> {
+    tauri::async_runtime::spawn_blocking(move || csv_import::preview_csv(&path, &options))
+        .await.map_err(export_error)?.map_err(export_error)
+}
+
+#[tauri::command]
+fn start_csv_import(
+    jobs: tauri::State<'_, csv_import::ImportJobs>, profile: ConnectionProfile, password: Option<String>,
+    object: catalog::ObjectRef, path: std::path::PathBuf, options: csv_import::CsvOptions,
+    mapping: Vec<csv_import::CsvMapping>,
+) -> uuid::Uuid {
+    jobs.start(profile, password, object, path, options, mapping)
+}
+
+#[tauri::command]
+fn poll_csv_import(
+    jobs: tauri::State<'_, csv_import::ImportJobs>, operation: uuid::Uuid,
+) -> Result<operation::OperationStatus, AppRuntimeError> {
+    jobs.status(operation).map_err(export_error)
+}
+
+#[tauri::command]
+fn stop_csv_import(
+    jobs: tauri::State<'_, csv_import::ImportJobs>, operation: uuid::Uuid,
+) -> Result<(), AppRuntimeError> {
+    jobs.stop(operation).map_err(export_error)
+}
+
+#[tauri::command]
+fn release_csv_import(jobs: tauri::State<'_, csv_import::ImportJobs>, operation: uuid::Uuid) {
+    jobs.release(operation);
 }
 
 #[tauri::command]
@@ -866,6 +920,7 @@ pub fn run() {
         .manage(session::SessionStore::default())
         .manage(export::CaptureStore::default())
         .manage(export::ExportJobs::default())
+        .manage(csv_import::ImportJobs::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
             classify_statement,
@@ -896,6 +951,12 @@ pub fn run() {
             captured_preview_page,
             release_capture,
             choose_export_destination,
+            choose_csv_source,
+            preview_csv,
+            start_csv_import,
+            poll_csv_import,
+            stop_csv_import,
+            release_csv_import,
             export_result,
             poll_export,
             cancel_export,
@@ -905,6 +966,7 @@ pub fn run() {
             set_transaction_mode,
             finish_transaction,
             explain_read,
+            apply_row_edits,
             query_library,
             record_executed_query,
             save_named_query,

@@ -18,12 +18,16 @@ export interface ForeignKey {
 
 export interface ObjectDetail {
   ddl: string | null;
+  editable?: boolean;
+  identityColumns?: string[];
   columns: Array<{
     name: string;
     databaseType: string;
     nullable: boolean;
     defaultExpression: string | null;
     primaryKeyPosition: number | null;
+    writable?: boolean;
+    generated?: boolean;
   }>;
   indexes: Array<{ name: string; ddl: string }>;
   triggers: Array<{ name: string; ddl: string }>;

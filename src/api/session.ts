@@ -1,5 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ConnectionProfile, ResultSet } from "./types";
+import type { ObjectRef } from "./catalog";
+import type { RowChange } from "../components/RowEditPanel";
+
+export function applyRowEdits(session: string, object: ObjectRef, changes: RowChange[]): Promise<number> {
+  return invoke("apply_row_edits", { session, object, changes });
+}
 
 export type OperationState = "running" | "cancellationRequested" | "completed" | "cancelled" | "failed" | "unknown";
 
