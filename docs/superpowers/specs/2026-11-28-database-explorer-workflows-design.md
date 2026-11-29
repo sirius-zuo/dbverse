@@ -1,6 +1,6 @@
 # DBVerse database explorer workflows
 
-**Design for review · November 28, 2026 · baseline `bcf7cc9`**
+**Approved design · November 28, 2026 · baseline `bcf7cc9`**
 
 ## Intent and scope
 
@@ -15,7 +15,7 @@ The user selected one specification and a phased plan covering all findings, inc
 | Complete the five existing workspaces and document expansion for future planning | Improves current workflows sooner, but leaves write workflows and additional engines without implementation tasks. |
 | **Selected: one phased plan, including expansion** | Fixes data and connection correctness first. Shared browsing, session, transfer, and write behavior then provides a contract for the additional engines. Each phase has an independently observable result. |
 
-The sequencing and detailed interaction defaults below are design proposals for review. The choice to include every finding is confirmed.
+The approved scope includes all five phases and the interaction defaults below.
 
 ## Current evidence and intended behavior
 
