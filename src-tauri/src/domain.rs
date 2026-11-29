@@ -20,6 +20,23 @@ pub struct ConnectionProfile {
     pub config: ConnectionConfig,
     pub secret_refs: Vec<SecretRef>,
     pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsConfig {
+    pub root_certificate: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +70,8 @@ pub enum ConnectionConfig {
         db: u8,
         #[serde(rename = "keySeparator")]
         key_separator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
     },
     Neo4j {
         host: String,
@@ -188,6 +207,7 @@ mod tests {
             username: None,
             db: 0,
             key_separator: ":".to_string(),
+            tls: None,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"kind\":\"redis\""), "expected kind:redis, got: {json}");

@@ -1,17 +1,23 @@
 import "@testing-library/jest-dom";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { listConnections } from "./api/profiles";
+import { sqliteExecuteFileQuery } from "./api/sqlite";
+import type { ConnectionProfile, ResultSet } from "./api/types";
 
 vi.mock("./api/tauri", () => ({
   appVersion: () => Promise.resolve("0.1.0"),
+  classifyStatement: () => Promise.resolve({ safety: "readOnly", reason: "SELECT" }),
 }));
 vi.mock("./api/profiles", () => ({
-  listConnections: () => Promise.resolve([]),
+  listConnections: vi.fn().mockResolvedValue([]),
   saveConnection: (p: unknown) => Promise.resolve([p]),
   deleteConnection: () => Promise.resolve([]),
 }));
+vi.mock("./api/sqlite", () => ({ sqliteExecuteFileQuery: vi.fn() }));
 
 describe("App", () => {
   it("shows the db type picker on cold start", () => {
@@ -25,5 +31,43 @@ describe("App", () => {
     await userEvent.click(screen.getByText("SQLite"));
     expect(screen.getByText("dbverse")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /sqlite/i })).toBeInTheDocument();
+  });
+
+  it("keeps a tab's draft, selection and late result when switching connections", async () => {
+    const profile = (name: string): ConnectionProfile => ({
+      id: name, kind: "sqlite", displayName: name,
+      config: { kind: "sqlite", path: `/tmp/${name}.db` }, secretRefs: [], lastUsedAt: null,
+    });
+    let finish!: (result: ResultSet) => void;
+    vi.mocked(listConnections).mockResolvedValueOnce([profile("First"), profile("Second")]);
+    vi.mocked(sqliteExecuteFileQuery).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByText("SQLite"));
+    await user.click(screen.getByRole("button", { name: "Open..." }));
+    await user.click(await screen.findByRole("button", { name: "First", exact: true }));
+    const getEditor = () => EditorView.findFromDOM(screen.getByRole("textbox", { name: "SQL editor" }))!;
+    const firstEditor = getEditor();
+    act(() => firstEditor.dispatch({ changes: { from: 0, to: firstEditor.state.doc.length, insert: "select 'first'" } }));
+    await user.click(screen.getByRole("button", { name: "Run" }));
+    act(() => firstEditor.dispatch({ selection: { anchor: 0, head: 6 } }));
+    await user.click(screen.getByRole("button", { name: "Open..." }));
+    await user.click(screen.getByRole("button", { name: "Second", exact: true }));
+    const secondEditor = getEditor();
+    act(() => secondEditor.dispatch({ changes: { from: 0, to: secondEditor.state.doc.length, insert: "select 'second'" } }));
+    finish({
+      columns: [{ name: "answer", valueType: "text", databaseType: null }],
+      rows: [[{ type: "text", value: "first result" }]],
+      metadata: { rowCount: 1, elapsedMs: null, operationId: null, notice: null },
+    });
+    expect(screen.queryByRole("cell", { name: "first result" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "First", exact: true }));
+    expect(getEditor().state.doc.toString()).toBe("select 'first'");
+    expect(getEditor().state.selection.main.to).toBe(6);
+    expect(await screen.findByRole("cell", { name: "first result" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close First" }));
+    await user.click(screen.getByRole("button", { name: "Open..." }));
+    await user.click(screen.getByRole("button", { name: "First", exact: true }));
+    expect(getEditor().state.doc.toString()).not.toBe("select 'first'");
   });
 });

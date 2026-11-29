@@ -1,4 +1,8 @@
-import { useState, useEffect, useCallback } from "react";
+import { SqlEditor, type SqlEditorHandle } from "../../components/SqlEditor";
+import { useSqlCompletion } from "../../components/useSqlCompletion";
+import { QueryLibrary } from "../../components/QueryLibrary";
+import { recordExecutedQuery } from "../../api/queryLibrary";
+import { useRef, useState, useEffect, useCallback } from "react";
 import type { ConnectionProfile, ResultSet } from "../../api/types";
 import { classifyStatement } from "../../api/tauri";
 import { postgresExecuteQuery } from "../../api/postgres";
@@ -26,6 +30,8 @@ function extractError(error: unknown): string {
 }
 
 export function PostgresWorkspace({ profile, initialPassword, selectedTable, onTablePreviewClose }: PostgresWorkspaceProps) {
+  const editor = useRef<SqlEditorHandle>(null);
+  const completion = useSqlCompletion(profile, initialPassword);
   const [sql, setSql] = useState("select current_database(), current_schema();");
   const [result, setResult] = useState<ResultSet | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -44,11 +50,12 @@ export function PostgresWorkspace({ profile, initialPassword, selectedTable, onT
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const runQuery = useCallback(async () => {
+  const runQuery = useCallback(async (statement: string) => {
+    if (running) return;
     setMessage(null);
     setRunning(true);
     try {
-      const classification = await classifyStatement(sql);
+      const classification = await classifyStatement(statement);
       if (
         classification.safety === "mutating" ||
         classification.safety === "ambiguous"
@@ -58,16 +65,18 @@ export function PostgresWorkspace({ profile, initialPassword, selectedTable, onT
         );
         if (!confirmed) return;
       }
-      const res = await postgresExecuteQuery(profile, initialPassword || null, sql);
+      const res = await postgresExecuteQuery(profile, initialPassword || null, statement);
       setResult(res);
+      void recordExecutedQuery(profile.id, statement, true).catch(() => {});
       setConnStatus("ok");
     } catch (error) {
+      void recordExecutedQuery(profile.id, statement, false).catch(() => {});
       setMessage(extractError(error));
       setConnStatus("error");
     } finally {
       setRunning(false);
     }
-  }, [profile, initialPassword, sql]);
+  }, [profile, initialPassword, running]);
 
   const statusLabel =
     connStatus === "testing" ? "Testing…" :
@@ -83,15 +92,13 @@ export function PostgresWorkspace({ profile, initialPassword, selectedTable, onT
         </div>
         <div className="pg-header-actions">
           <span className={`pg-conn-status pg-conn-status-${connStatus}`}>{statusLabel}</span>
-          <button onClick={runQuery} disabled={running}>{running ? "Running…" : "Run"}</button>
+          <button onClick={() => editor.current?.run()} disabled={running}>{running ? "Running…" : "Run"}</button>
         </div>
       </header>
-      <textarea
-        className="query-editor"
-        value={sql}
-        onChange={(event) => setSql(event.target.value)}
-      />
+      <SqlEditor ref={editor} dialect="postgresql" completion={completion}
+        text={sql} onChange={setSql} onRun={runQuery} />
       {message ? <div className="error-banner">{message}</div> : null}
+      <QueryLibrary profileId={profile.id} draft={sql} onOpen={setSql} />
       <ResultGrid result={result} />
       {selectedTable && (
         <CatalogTablePreview

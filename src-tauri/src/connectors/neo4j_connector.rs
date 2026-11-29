@@ -7,6 +7,7 @@ use crate::neo4j_model::{
 use crate::result_model::Value;
 use neo4rs::{query, BoltType, ConfigBuilder, Graph};
 use std::collections::BTreeMap;
+use crate::transport::{forward_route, ssh_route, tls_client, RouteLease};
 
 pub fn build_neo4j_uri(profile: &ConnectionProfile) -> Option<String> {
     let ConnectionConfig::Neo4j { host, port, scheme, .. } = &profile.config else {
@@ -33,11 +34,28 @@ fn make_query_error(e: impl std::fmt::Display) -> AppRuntimeError {
     AppRuntimeError::User(AppError::query_failed("Cypher query failed.", e))
 }
 
-async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<Graph, AppRuntimeError> {
-    let ConnectionConfig::Neo4j { username, database, .. } = &profile.config else {
+async fn connect(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+) -> Result<(Graph, Option<RouteLease>), AppRuntimeError> {
+    let ConnectionConfig::Neo4j { host, port, scheme, username, database, .. } = &profile.config else {
         return Err(make_conn_error("Not a Neo4j profile"));
     };
-    let uri = build_neo4j_uri(profile).ok_or_else(|| make_conn_error("Not a Neo4j profile"))?;
+    let route = ssh_route(profile).await.map_err(make_conn_error)?;
+    let lease = if let Some(route) = route {
+        let secure = matches!(scheme, Neo4jScheme::BoltSecure | Neo4jScheme::Neo4jRoutingSecure);
+        let tls = secure.then(|| tls_client(true, None)).transpose().map_err(make_conn_error)?;
+        Some(forward_route(route, host, *port, tls).await.map_err(make_conn_error)?)
+    } else { None };
+    let uri = if let Some(lease) = &lease {
+        let driver_scheme = match scheme {
+            Neo4jScheme::Neo4jRouting | Neo4jScheme::Neo4jRoutingSecure => "neo4j",
+            _ => "bolt",
+        };
+        format!("{driver_scheme}://127.0.0.1:{}", lease.endpoint.port)
+    } else {
+        build_neo4j_uri(profile).ok_or_else(|| make_conn_error("Not a Neo4j profile"))?
+    };
     let config = ConfigBuilder::default()
         .uri(uri)
         .user(username.as_str())
@@ -45,7 +63,7 @@ async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<
         .db(database.as_str())
         .build()
         .map_err(make_conn_error)?;
-    Graph::connect(config).await.map_err(make_conn_error)
+    Ok((Graph::connect(config).await.map_err(make_conn_error)?, lease))
 }
 
 // Adapter from `neo4rs::BoltType` (the live driver's dynamic value type) into
@@ -118,7 +136,7 @@ pub async fn execute_neo4j_query(
     password: Option<&str>,
     cypher: &str,
 ) -> Result<Neo4jQueryResult, AppRuntimeError> {
-    let graph = connect(profile, password).await?;
+    let (graph, _lease) = connect(profile, password).await?;
     let mut stream = graph.execute(query(cypher)).await.map_err(make_query_error)?;
 
     let mut column_names: Vec<String> = Vec::new();
@@ -129,9 +147,9 @@ pub async fn execute_neo4j_query(
             Ok(Some(row)) => {
                 if column_names.is_empty() {
                     column_names = row
-                        .to::<neo4rs::Keys<Vec<&str>>>()
-                        .map(|keys| keys.0.iter().map(|k| k.to_string()).collect())
-                        .unwrap_or_default();
+                        .to_strict::<BTreeMap<String, serde::de::IgnoredAny>>()
+                        .map(|attributes| attributes.into_keys().collect())
+                        .map_err(make_query_error)?;
                 }
                 let values = column_names
                     .iter()
@@ -203,6 +221,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         }
     }
 
@@ -239,6 +258,7 @@ mod tests {
             config: ConnectionConfig::Sqlite { path: "/tmp/test.db".into() },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(build_neo4j_uri(&profile).is_none());
     }

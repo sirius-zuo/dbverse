@@ -1,4 +1,8 @@
-import { useState, useEffect } from "react";
+import { SqlEditor, type SqlEditorHandle } from "../../components/SqlEditor";
+import { useSqlCompletion } from "../../components/useSqlCompletion";
+import { QueryLibrary } from "../../components/QueryLibrary";
+import { recordExecutedQuery } from "../../api/queryLibrary";
+import { useRef, useState, useEffect } from "react";
 import type { ConnectionProfile, ResultSet, TableSchema } from "../../api/types";
 import { classifyStatement } from "../../api/tauri";
 import { sqliteExecuteFileQuery } from "../../api/sqlite";
@@ -15,6 +19,8 @@ interface SQLiteWorkspaceProps {
 export function SQLiteWorkspace({ profile, selectedTable, onTablePreviewClose }: SQLiteWorkspaceProps) {
   const path =
     profile.config.kind === "sqlite" ? profile.config.path : "";
+  const editor = useRef<SqlEditorHandle>(null);
+  const completion = useSqlCompletion(profile);
   const [sql, setSql] = useState(
     "select name, type from sqlite_master order by type, name;"
   );
@@ -42,9 +48,9 @@ export function SQLiteWorkspace({ profile, selectedTable, onTablePreviewClose }:
       });
   }, [path, selectedTable]);
 
-  async function runQuery() {
+  async function runQuery(statement: string) {
     setMessage(null);
-    const classification = await classifyStatement(sql);
+    const classification = await classifyStatement(statement);
     if (
       classification.safety === "mutating" ||
       classification.safety === "ambiguous"
@@ -56,8 +62,10 @@ export function SQLiteWorkspace({ profile, selectedTable, onTablePreviewClose }:
     }
 
     try {
-      setResult(await sqliteExecuteFileQuery(path, sql));
+      setResult(await sqliteExecuteFileQuery(path, statement));
+      void recordExecutedQuery(profile.id, statement, true).catch(() => {});
     } catch (error) {
+      void recordExecutedQuery(profile.id, statement, false).catch(() => {});
       setMessage(
         error instanceof Error ? error.message : "SQLite query failed."
       );
@@ -71,18 +79,16 @@ export function SQLiteWorkspace({ profile, selectedTable, onTablePreviewClose }:
           <h2>SQLite Workspace</h2>
           <p>{path || "No file path selected"}</p>
         </div>
-        <button onClick={runQuery} disabled={!path.trim()}>
+        <button onClick={() => editor.current?.run()} disabled={!path.trim()}>
           Run
         </button>
       </header>
-      <textarea
-        className="query-editor"
-        value={sql}
-        onChange={(event) => setSql(event.target.value)}
-      />
+      <SqlEditor ref={editor} dialect="sqlite" completion={completion}
+        text={sql} onChange={setSql} onRun={runQuery} />
       {message ? (
         <div className="error-banner">{message}</div>
       ) : null}
+      <QueryLibrary profileId={profile.id} draft={sql} onOpen={setSql} />
       <ResultGrid result={result} />
       {selectedTable && tableError && (
         <div className="table-preview-error">{tableError}</div>

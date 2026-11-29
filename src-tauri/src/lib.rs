@@ -5,6 +5,7 @@ pub mod embeddings;
 pub mod errors;
 pub mod neo4j_model;
 pub mod profiles;
+mod query_library;
 pub mod query_safety;
 pub mod redis_model;
 pub mod result_model;
@@ -169,6 +170,61 @@ fn catalog_error(error: impl std::fmt::Display) -> AppRuntimeError {
 }
 
 #[tauri::command]
+fn configure_ssh_session(profile_id: uuid::Uuid, password: Option<String>) {
+    transport::update_ssh_secret(profile_id, password);
+}
+
+async fn with_query_library<T: Send + 'static>(
+    app: tauri::AppHandle,
+    query: impl FnOnce(query_library::Library) -> Result<T, query_library::LibraryError> + Send + 'static,
+) -> Result<T, AppRuntimeError> {
+    use tauri::Manager;
+    let path = app.path().app_data_dir().map_err(catalog_error)?;
+    tauri::async_runtime::spawn_blocking(move || query(query_library::Library::open(&path)?))
+        .await.map_err(catalog_error)?
+        .map_err(|error| AppRuntimeError::User(AppError::query_failed("Could not update the query library.", error)))
+}
+
+#[tauri::command]
+async fn query_library(
+    app: tauri::AppHandle,
+    profile_id: uuid::Uuid,
+    search: String,
+) -> Result<query_library::QueryLibrary, AppRuntimeError> {
+    with_query_library(app, move |library| library.search(profile_id, &search)).await
+}
+
+#[tauri::command]
+async fn record_executed_query(
+    app: tauri::AppHandle,
+    profile_id: uuid::Uuid,
+    text: String,
+    succeeded: bool,
+) -> Result<(), AppRuntimeError> {
+    with_query_library(app, move |library| library.record(profile_id, &text, succeeded)).await
+}
+
+#[tauri::command]
+async fn save_named_query(
+    app: tauri::AppHandle,
+    profile_id: uuid::Uuid,
+    id: uuid::Uuid,
+    name: String,
+    text: String,
+) -> Result<(), AppRuntimeError> {
+    with_query_library(app, move |library| library.save(profile_id, id, &name, &text)).await
+}
+
+#[tauri::command]
+async fn delete_named_query(
+    app: tauri::AppHandle,
+    profile_id: uuid::Uuid,
+    id: uuid::Uuid,
+) -> Result<(), AppRuntimeError> {
+    with_query_library(app, move |library| library.delete_saved(profile_id, id)).await
+}
+
+#[tauri::command]
 async fn list_catalog(
     profile: domain::ConnectionProfile,
     password: Option<String>,
@@ -176,6 +232,21 @@ async fn list_catalog(
     let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
         .await.map_err(catalog_error)?;
     catalog::list_pg_objects(&client).await.map_err(catalog_error)
+}
+
+#[tauri::command]
+async fn catalog_completions(
+    profile: domain::ConnectionProfile,
+    password: Option<String>,
+) -> Result<Vec<catalog::CompletionTable>, AppRuntimeError> {
+    if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
+        let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(catalog_error)?;
+        return catalog::list_sqlite_completions(&connection).map_err(catalog_error);
+    }
+    let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
+        .await.map_err(catalog_error)?;
+    catalog::list_pg_completions(&client).await.map_err(catalog_error)
 }
 
 #[tauri::command]
@@ -555,7 +626,13 @@ pub fn run() {
             sqlite_get_table_page_sorted,
             sqlite_get_total_rows,
             postgres_execute_query,
+            configure_ssh_session,
+            query_library,
+            record_executed_query,
+            save_named_query,
+            delete_named_query,
             list_catalog,
+            catalog_completions,
             describe_catalog_object,
             browse_catalog_rows,
             embed_text_openai,

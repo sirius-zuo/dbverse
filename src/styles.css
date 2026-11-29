@@ -1571,3 +1571,7 @@ select:focus { border-color: var(--bd-hi); }
   transition: border-color 0.15s;
 }
 .workspace input:focus { border-color: var(--bd-hi); }
+
+.workspace-panel:not([hidden]) {
+  display: contents;
+}

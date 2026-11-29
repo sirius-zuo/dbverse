@@ -141,6 +141,10 @@ cargo test                 # Rust unit tests only
 
 For PostgreSQL, select **Require TLS and verify server identity** to verify the hostname and certificate. Enter a CA certificate path to trust a private CA, or leave it blank to use system trust roots.
 
+Redis also offers verified TLS with an optional CA file. For an SSH bastion, enable **Use SSH tunnel** and enter the bastion host, port, username and its trusted SHA256 host-key fingerprint. Enter the SSH password separately from the database password when opening the profile. The database host is resolved from the bastion and remains the identity checked by verified TLS.
+
+SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you switch tabs. Open **History and saved queries** to search execution history or save a named query. In SQL editors, **Run** or Ctrl/Cmd+Enter executes the selection or the statement at the cursor. Completion uses the connected database's visible catalog.
+
 ## Extending dbverse
 
 Adding a new database requires two things:

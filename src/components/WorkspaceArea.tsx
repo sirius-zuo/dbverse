@@ -4,6 +4,13 @@ import { WorkspaceRouter } from "./WorkspaceRouter";
 import { NewConnectionForm } from "./NewConnectionForm";
 import { SaveConnectionModal } from "./SaveConnectionModal";
 
+export interface WorkspaceSelection {
+  table?: TableSelection;
+  dataset?: DatasetSelection;
+  redisKey?: string;
+  neo4jQuery?: { cypher: string; nonce: string };
+}
+
 interface Props {
   tabs: Tab[];
   activeTabId: string | null;
@@ -11,16 +18,13 @@ interface Props {
   onActivate(id: string): void;
   onClose(id: string): void;
   onNew(): void;
-  onConnectNew(tabId: string, profile: ConnectionProfile, password?: string): void;
-  onConnectEdit(tabId: string, profile: ConnectionProfile): void;
+  onConnectNew(tabId: string, profile: ConnectionProfile, password?: string, sshPassword?: string): void;
+  onConnectEdit(tabId: string, profile: ConnectionProfile, sshPassword?: string): void;
   onSave(tabId: string, name: string): void;
   onSkipSave(tabId: string): void;
   onCancelSave(): void;
-  selectedTable: TableSelection | null;
-  selectedDataset: DatasetSelection | null;
-  selectedRedisKey: { profileId: string; key: string } | null;
-  selectedNeo4jQuery: { profileId: string; cypher: string; nonce: string } | null;
-  onTablePreviewClose(): void;
+  selections: Record<string, WorkspaceSelection>;
+  onTablePreviewClose(tabId: string): void;
   onInteract?(): void;
 }
 
@@ -36,10 +40,7 @@ export function WorkspaceArea({
   onSave,
   onSkipSave,
   onCancelSave,
-  selectedTable,
-  selectedDataset,
-  selectedRedisKey,
-  selectedNeo4jQuery,
+  selections,
   onTablePreviewClose,
   onInteract,
 }: Props) {
@@ -58,7 +59,7 @@ export function WorkspaceArea({
       return (
         <NewConnectionForm
           kind={activeTab.kind}
-          onConnect={(profile, password) => onConnectNew(activeTab.id, profile, password)}
+          onConnect={(profile, password, sshPassword) => onConnectNew(activeTab.id, profile, password, sshPassword)}
           onCancel={() => onClose(activeTab.id)}
         />
       );
@@ -68,33 +69,12 @@ export function WorkspaceArea({
         <NewConnectionForm
           kind={activeTab.profile.kind}
           initialProfile={activeTab.profile}
-          onConnect={(profile) => onConnectEdit(activeTab.id, profile)}
+          onConnect={(profile, _password, sshPassword) => onConnectEdit(activeTab.id, profile, sshPassword)}
           onCancel={() => onClose(activeTab.id)}
         />
       );
     }
-    return (
-      <WorkspaceRouter
-        key={activeTab.id}
-        profile={activeTab.profile}
-        sessionPassword={activeTab.type === "workspace" ? activeTab.sessionPassword : undefined}
-        selectedTable={selectedTable}
-        selectedDataset={selectedDataset}
-        selectedRedisKey={
-          selectedRedisKey && activeTab?.type === "workspace"
-            ? selectedRedisKey.profileId === activeTab.profile.id
-              ? selectedRedisKey.key
-              : null
-            : null
-        }
-        selectedNeo4jQuery={
-          selectedNeo4jQuery && activeTab?.type === "workspace" && selectedNeo4jQuery.profileId === activeTab.profile.id
-            ? { cypher: selectedNeo4jQuery.cypher, nonce: selectedNeo4jQuery.nonce }
-            : null
-        }
-        onTablePreviewClose={onTablePreviewClose}
-      />
-    );
+    return null;
   }
 
   return (
@@ -107,6 +87,23 @@ export function WorkspaceArea({
         onNew={onNew}
       />
       {renderContent()}
+      {tabs.map((tab) => {
+        if (tab.type !== "workspace") return null;
+        const selection = selections[tab.id];
+        return (
+          <div key={tab.id} hidden={tab.id !== activeTabId} className="workspace-panel">
+            <WorkspaceRouter
+              profile={tab.profile}
+              sessionPassword={tab.sessionPassword}
+              selectedTable={selection?.table ?? null}
+              selectedDataset={selection?.dataset ?? null}
+              selectedRedisKey={selection?.redisKey ?? null}
+              selectedNeo4jQuery={selection?.neo4jQuery ?? null}
+              onTablePreviewClose={() => onTablePreviewClose(tab.id)}
+            />
+          </div>
+        );
+      })}
       {pendingSave && (
         <SaveConnectionModal
           defaultName={pendingSave.profile.displayName}

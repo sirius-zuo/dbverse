@@ -5,32 +5,44 @@ use crate::redis_model::{
     RedisResponse, StreamEntry, ZSetEntry,
 };
 use std::collections::HashMap;
+use crate::transport::{connect_stream, ssh_route, tls_client, SshRoute};
 
-pub fn build_redis_url(profile: &ConnectionProfile, password: Option<&str>) -> Option<String> {
-    let ConnectionConfig::Redis { host, port, username, db, .. } = &profile.config else {
-        return None;
-    };
-    let auth = match (username.as_deref(), password) {
-        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
-            format!("{}:{}@", urlencoding(u), urlencoding(p))
-        }
-        (_, Some(p)) if !p.is_empty() => format!(":{}@", urlencoding(p)),
-        _ => String::new(),
-    };
-    Some(format!("redis://{}{}:{}/{}", auth, host, port, db))
+struct RedisDriver {
+    task: tokio::task::JoinHandle<()>,
+    _route: Option<SshRoute>,
 }
 
-fn urlencoding(s: &str) -> String {
-    // Encode UTF-8 bytes, not Unicode codepoints, to produce correct percent-encoding.
-    s.bytes()
-        .flat_map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                format!("{}", b as char).chars().collect::<Vec<_>>()
-            } else {
-                format!("%{:02X}", b).chars().collect::<Vec<_>>()
-            }
-        })
-        .collect()
+impl Drop for RedisDriver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn redis_credentials(username: Option<&str>, password: Option<&str>, db: u8) -> redis::RedisConnectionInfo {
+    let password = password.filter(|password| !password.is_empty()).map(str::to_owned);
+    redis::RedisConnectionInfo {
+        db: i64::from(db),
+        username: password.as_ref().and(username).filter(|username| !username.is_empty()).map(str::to_owned),
+        password,
+        ..Default::default()
+    }
+}
+
+async fn connect_redis(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+) -> Result<(redis::aio::MultiplexedConnection, RedisDriver), AppRuntimeError> {
+    let ConnectionConfig::Redis { host, port, username, db, tls, .. } = &profile.config else {
+        return Err(make_conn_error("Not a Redis profile"));
+    };
+    let tls = tls.as_ref().map(|config| tls_client(true, config.root_certificate.as_deref()))
+        .transpose().map_err(make_conn_error)?;
+    let route = ssh_route(profile).await.map_err(make_conn_error)?;
+    let stream = connect_stream(route.as_ref(), host, *port, tls).await.map_err(make_conn_error)?;
+    let credentials = redis_credentials(username.as_deref(), password, *db);
+    let (connection, driver) = redis::aio::MultiplexedConnection::new(&credentials, stream)
+        .await.map_err(make_conn_error)?;
+    Ok((connection, RedisDriver { task: tokio::spawn(driver), _route: route }))
 }
 
 fn make_conn_error(e: impl std::fmt::Display) -> AppRuntimeError {
@@ -76,14 +88,7 @@ pub async fn execute_redis_command(
     password: Option<&str>,
     command: &str,
 ) -> Result<RedisResponse, AppRuntimeError> {
-    let url = build_redis_url(profile, password)
-        .ok_or_else(|| make_conn_error("Not a Redis profile"))?;
-
-    let client = redis::Client::open(url.as_str()).map_err(make_conn_error)?;
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .map_err(make_conn_error)?;
+    let (mut conn, _driver) = connect_redis(profile, password).await?;
 
     let parts: Vec<&str> = command.split_whitespace().collect();
     if parts.is_empty() {
@@ -106,14 +111,7 @@ pub async fn scan_redis_keys(
     cursor: u64,
     count: u32,
 ) -> Result<RedisScanResult, AppRuntimeError> {
-    let url = build_redis_url(profile, password)
-        .ok_or_else(|| make_conn_error("Not a Redis profile"))?;
-
-    let client = redis::Client::open(url.as_str()).map_err(make_conn_error)?;
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .map_err(make_conn_error)?;
+    let (mut conn, _driver) = connect_redis(profile, password).await?;
 
     let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
         .arg(cursor)
@@ -133,14 +131,7 @@ pub async fn get_redis_key(
     password: Option<&str>,
     key: &str,
 ) -> Result<RedisKeyInfo, AppRuntimeError> {
-    let url = build_redis_url(profile, password)
-        .ok_or_else(|| make_conn_error("Not a Redis profile"))?;
-
-    let client = redis::Client::open(url.as_str()).map_err(make_conn_error)?;
-    let mut conn = client
-        .get_multiplexed_async_connection()
-        .await
-        .map_err(make_conn_error)?;
+    let (mut conn, _driver) = connect_redis(profile, password).await?;
 
     let type_str: String = redis::cmd("TYPE")
         .arg(key)
@@ -280,65 +271,18 @@ fn parse_stream(value: redis::Value) -> Vec<StreamEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ConnectionConfig, ConnectionProfile};
-    use uuid::Uuid;
-
-    fn redis_profile(username: Option<&str>, db: u8) -> ConnectionProfile {
-        ConnectionProfile {
-            id: Uuid::new_v4(),
-            display_name: "test".into(),
-            kind: crate::domain::DatabaseKind::Redis,
-            config: ConnectionConfig::Redis {
-                host: "localhost".into(),
-                port: 6379,
-                username: username.map(str::to_string),
-                db,
-                key_separator: ":".into(),
-            },
-            secret_refs: vec![],
-            last_used_at: None,
-        }
-    }
 
     #[test]
-    fn url_no_auth() {
-        let profile = redis_profile(None, 0);
-        let url = build_redis_url(&profile, None).unwrap();
-        assert_eq!(url, "redis://localhost:6379/0");
-    }
-
-    #[test]
-    fn url_password_only() {
-        let profile = redis_profile(None, 1);
-        let url = build_redis_url(&profile, Some("secret")).unwrap();
-        assert_eq!(url, "redis://:secret@localhost:6379/1");
-    }
-
-    #[test]
-    fn url_username_and_password() {
-        let profile = redis_profile(Some("alice"), 2);
-        let url = build_redis_url(&profile, Some("pass")).unwrap();
-        assert_eq!(url, "redis://alice:pass@localhost:6379/2");
-    }
-
-    #[test]
-    fn url_wrong_kind_returns_none() {
-        let profile = ConnectionProfile {
-            id: Uuid::new_v4(),
-            display_name: "test".into(),
-            kind: crate::domain::DatabaseKind::Sqlite,
-            config: ConnectionConfig::Sqlite { path: "/tmp/test.db".into() },
-            secret_refs: vec![],
-            last_used_at: None,
-        };
-        assert!(build_redis_url(&profile, None).is_none());
-    }
-
-    #[test]
-    fn url_special_chars_in_credentials_are_encoded() {
-        let profile = redis_profile(Some("user@host"), 0);
-        let url = build_redis_url(&profile, Some("p@ss:w%rd")).unwrap();
-        assert!(url.contains("user%40host"), "@ in username must be encoded");
-        assert!(url.contains("p%40ss%3Aw%25rd"), "@ : % in password must be encoded");
+    fn redis_credentials_preserve_values_and_accept_passwordless_profiles() {
+        let auth = redis_credentials(Some("named user"), Some("p@ss word"), 2);
+        assert_eq!(auth.db, 2);
+        assert_eq!(auth.username.as_deref(), Some("named user"));
+        assert_eq!(auth.password.as_deref(), Some("p@ss word"));
+        let no_auth = redis_credentials(None, Some(""), 0);
+        assert_eq!(no_auth.db, 0);
+        assert!(no_auth.password.is_none());
+        let legacy = redis_credentials(None, Some("legacy"), 1);
+        assert!(legacy.username.is_none());
+        assert_eq!(legacy.password.as_deref(), Some("legacy"));
     }
 }

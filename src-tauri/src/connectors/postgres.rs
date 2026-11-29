@@ -1,13 +1,15 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, PostgresSslMode};
 use crate::result_model::{ResultColumn, ResultMetadata, ResultSet, Value, ValueType};
 
-use crate::transport::{tls_client, Endpoint};
+use crate::transport::{forward_route, ssh_route, tls_client, Endpoint, RouteError, RouteLease};
 use tokio_postgres::{config::SslMode, Client, Config};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PostgresOpenError {
     #[error("Invalid PostgreSQL profile.")]
     InvalidProfile,
+    #[error(transparent)]
+    Route(#[from] RouteError),
     #[error("Could not configure PostgreSQL TLS: {0}")]
     Tls(#[from] std::io::Error),
     #[error("Could not connect to PostgreSQL: {0}")]
@@ -50,22 +52,43 @@ fn connection_config<'a>(
     Ok((config, *ssl_mode, tls_root_certificate.as_deref()))
 }
 
+pub(crate) struct PostgresDriver {
+    task: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+    _route: Option<RouteLease>,
+}
+
+impl Drop for PostgresDriver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub(crate) async fn open_postgres(
     profile: &ConnectionProfile,
     password: Option<&str>,
     endpoint: Option<&Endpoint>,
-) -> Result<(Client, tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>), PostgresOpenError> {
+) -> Result<(Client, PostgresDriver), PostgresOpenError> {
+    let ConnectionConfig::Postgresql { host, port, .. } = &profile.config else {
+        return Err(PostgresOpenError::InvalidProfile);
+    };
+    let lease = if let Some(route) = ssh_route(profile).await? {
+        Some(forward_route(route, host, *port, None).await?)
+    } else {
+        None
+    };
+    let endpoint = lease.as_ref().map(|lease| &lease.endpoint).or(endpoint);
     let (config, mode, ca_path) = connection_config(profile, password, endpoint)?;
-    if mode == PostgresSslMode::Disable {
+    let (client, task) = if mode == PostgresSslMode::Disable {
         let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
-        return Ok((client, tokio::spawn(connection)));
-    }
-
-    let tls = tls_client(mode == PostgresSslMode::VerifyFull, ca_path)?;
-    let (client, connection) = config
-        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
-        .await?;
-    Ok((client, tokio::spawn(connection)))
+        (client, tokio::spawn(connection))
+    } else {
+        let tls = tls_client(mode == PostgresSslMode::VerifyFull, ca_path)?;
+        let (client, connection) = config
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
+            .await?;
+        (client, tokio::spawn(connection))
+    };
+    Ok((client, PostgresDriver { task, _route: lease }))
 }
 
 #[derive(Debug)]
@@ -268,6 +291,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         }
     }
 

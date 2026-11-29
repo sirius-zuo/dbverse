@@ -127,6 +127,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -142,6 +143,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -157,6 +159,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -170,6 +173,7 @@ mod tests {
             config: ConnectionConfig::Sqlite { path: "".to_string() },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -190,6 +194,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -214,6 +219,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         let profiles = vec![profile.clone()];
         save_profiles(tmp, &profiles).expect("save should succeed");
@@ -239,6 +245,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -258,6 +265,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }

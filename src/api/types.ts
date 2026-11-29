@@ -25,6 +25,7 @@ export type ConnectionConfig =
       username: string | null;
       db: number;
       keySeparator: string;
+      tls?: { rootCertificate: string | null };
     }
   | {
       kind: "neo4j";
@@ -47,6 +48,14 @@ export interface ConnectionProfile {
   config: ConnectionConfig;
   secretRefs: SecretRef[];
   lastUsedAt: string | null;
+  ssh?: SshConfig;
+}
+
+export interface SshConfig {
+  host: string;
+  port: number;
+  username: string;
+  fingerprint: string;
 }
 
 export interface ConnectorCapabilities {

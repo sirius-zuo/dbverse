@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { ConnectionProfile, DatabaseKind, Neo4jScheme, PostgresSslMode } from "../api/types";
+import type { ConnectionProfile, DatabaseKind, Neo4jScheme, PostgresSslMode, SshConfig } from "../api/types";
 
 interface Props {
   kind: DatabaseKind;
   initialProfile?: ConnectionProfile;
-  onConnect(profile: ConnectionProfile, password?: string): void;
+  onConnect(profile: ConnectionProfile, password?: string, sshPassword?: string): void;
   onCancel(): void;
 }
 
@@ -47,6 +47,8 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     initCfg?.kind === "redis" ? (initCfg.username ?? "") : ""
   );
   const [redisPassword, setRedisPassword] = useState("");
+  const [redisTls, setRedisTls] = useState(initCfg?.kind === "redis" && !!initCfg.tls);
+  const [redisRoot, setRedisRoot] = useState(initCfg?.kind === "redis" ? initCfg.tls?.rootCertificate ?? "" : "");
   const [redisSeparator, setRedisSeparator] = useState(
     initCfg?.kind === "redis" ? initCfg.keySeparator : ":"
   );
@@ -66,6 +68,8 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     initCfg?.kind === "neo4j" ? initCfg.database : "neo4j"
   );
   const [neo4jPassword, setNeo4jPassword] = useState("");
+  const [ssh, setSsh] = useState<SshConfig | null>(initialProfile?.ssh ?? null);
+  const [sshPassword, setSshPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   function buildProfile(): ConnectionProfile | null {
@@ -126,6 +130,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
           username: redisUsername.trim() || null,
           db: dbNum,
           keySeparator: redisSeparator || ":",
+          ...(redisTls ? { tls: { rootCertificate: redisRoot.trim() || null } } : {}),
         },
         secretRefs: initialProfile?.secretRefs ?? [],
         lastUsedAt: null,
@@ -176,7 +181,27 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
       kind === "redis" ? redisPassword :
       kind === "neo4j" ? neo4jPassword :
       undefined;
-    onConnect(profile, password);
+    if (!ssh) {
+      onConnect(profile, password);
+      return;
+    }
+    const fingerprint = ssh.fingerprint.trim();
+    if (!ssh.host.trim() || !ssh.username.trim() || !Number.isInteger(ssh.port) || ssh.port < 1 || ssh.port > 65535) {
+      setError("Enter an SSH host, username and port between 1 and 65535.");
+      return;
+    }
+    if (!/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) {
+      setError("Enter the bastion’s SHA256 host key fingerprint.");
+      return;
+    }
+    if (!initialProfile && !sshPassword) {
+      setError("Enter the SSH password.");
+      return;
+    }
+    onConnect({
+      ...profile,
+      ssh: { ...ssh, host: ssh.host.trim(), username: ssh.username.trim(), fingerprint },
+    }, password, sshPassword || undefined);
   }
 
   return (
@@ -328,6 +353,53 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
         </>
       )}
 
+      {kind === "redis" && (
+        <>
+          <label className="field-label">
+            <input type="checkbox" checked={redisTls} onChange={(event) => setRedisTls(event.target.checked)} />
+            Require TLS and verify server identity
+          </label>
+          {redisTls && (
+            <label className="field-label">
+              Redis CA certificate path
+              <input value={redisRoot} onChange={(event) => setRedisRoot(event.target.value)} placeholder="Optional PEM file" />
+            </label>
+          )}
+        </>
+      )}
+      {kind !== "sqlite" && kind !== "lancedb" && (
+        <>
+          <label className="field-label">
+            <input type="checkbox" checked={ssh !== null} onChange={(event) => {
+              setSsh(event.target.checked ? { host: "", port: 22, username: "", fingerprint: "" } : null);
+              setSshPassword("");
+            }} />
+            Use SSH tunnel
+          </label>
+          {ssh && (
+            <fieldset>
+              <legend>SSH bastion</legend>
+              <label className="field-label">SSH host
+                <input value={ssh.host} onChange={(event) => setSsh({ ...ssh, host: event.target.value })} />
+              </label>
+              <label className="field-label">SSH port
+                <input type="number" min={1} max={65535} value={ssh.port || ""}
+                  onChange={(event) => setSsh({ ...ssh, port: Number(event.target.value) })} />
+              </label>
+              <label className="field-label">SSH username
+                <input value={ssh.username} onChange={(event) => setSsh({ ...ssh, username: event.target.value })} />
+              </label>
+              <label className="field-label">SSH host key fingerprint
+                <input value={ssh.fingerprint} onChange={(event) => setSsh({ ...ssh, fingerprint: event.target.value })}
+                  placeholder="SHA256:… from your bastion administrator" />
+              </label>
+              <label className="field-label">SSH password
+                <input type="password" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} />
+              </label>
+            </fieldset>
+          )}
+        </>
+      )}
       {error && <div className="error-banner">{error}</div>}
 
       <div className="form-actions">

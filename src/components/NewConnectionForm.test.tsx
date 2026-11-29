@@ -93,6 +93,24 @@ describe("NewConnectionForm — sqlite", () => {
 });
 
 describe("NewConnectionForm — postgresql", () => {
+  it("keeps the bastion password out of the saved connection profile", async () => {
+    const onConnect = vi.fn();
+    render(<NewConnectionForm kind="postgresql" onConnect={onConnect} onCancel={vi.fn()} />);
+    await userEvent.click(screen.getByLabelText("Use SSH tunnel"));
+    await userEvent.type(screen.getByLabelText("SSH host"), "bastion.example");
+    await userEvent.type(screen.getByLabelText("SSH username"), "operator");
+    await userEvent.type(screen.getByLabelText("SSH host key fingerprint"), "SHA256:".concat("A".repeat(43)));
+    await userEvent.type(screen.getByLabelText("SSH password"), "tunnel secret");
+    await userEvent.type(screen.getByLabelText("Password"), "database secret");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    const [profile, databasePassword, sshPassword] = onConnect.mock.calls[0];
+    expect(profile.ssh).toEqual({
+      host: "bastion.example", port: 22, username: "operator", fingerprint: `SHA256:${"A".repeat(43)}`,
+    });
+    expect(JSON.stringify(profile)).not.toMatch(/(?:tunnel|database) secret/);
+    expect([databasePassword, sshPassword]).toEqual(["database secret", "tunnel secret"]);
+  });
+
   it("saves a verified TLS profile with its optional trust root", async () => {
     const onConnect = vi.fn();
     render(<NewConnectionForm kind="postgresql" onConnect={onConnect} onCancel={vi.fn()} />);

@@ -103,6 +103,46 @@ pub(crate) struct BrowsePage {
     next_offset: Option<usize>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct CompletionTable {
+    schema: Option<String>,
+    name: String,
+    columns: Vec<String>,
+}
+
+pub(crate) async fn list_pg_completions(
+    client: &impl GenericClient,
+) -> Result<Vec<CompletionTable>, CatalogError> {
+    let rows = client.query(r#"
+        SELECT n.nspname::text, c.relname::text,
+               ARRAY(SELECT a.attname::text FROM pg_attribute a
+                     WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum)
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')
+            AND NOT pg_is_other_temp_schema(n.oid) AND c.relkind IN ('r','p','v','m','f')
+        ORDER BY n.nspname, c.relname
+    "#, &[]).await?;
+    Ok(rows.into_iter().map(|row| CompletionTable {
+        schema: Some(row.get(0)), name: row.get(1), columns: row.get(2),
+    }).collect())
+}
+
+pub(crate) fn list_sqlite_completions(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<CompletionTable>> {
+    let mut statement = connection.prepare("
+        SELECT m.name, a.name FROM sqlite_schema m JOIN pragma_table_xinfo(m.name) a
+        WHERE m.type IN ('table','view') AND substr(m.name,1,7) <> 'sqlite_' ORDER BY m.name, a.cid
+    ")?;
+    let mut tables = BTreeMap::<String, Vec<String>>::new();
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for row in rows {
+        let (name, column) = row?;
+        tables.entry(name).or_default().push(column);
+    }
+    Ok(tables.into_iter().map(|(name, columns)| CompletionTable { schema: None, name, columns }).collect())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CatalogError {
     #[error(transparent)]

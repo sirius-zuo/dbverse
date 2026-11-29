@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { extractApiError } from "./api/errors";
 import { appVersion } from "./api/tauri";
 import { listConnections, saveConnection, deleteConnection } from "./api/profiles";
-import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema, TableSelection } from "./api/types";
+import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema } from "./api/types";
 import { DbTypePicker } from "./components/DbTypePicker";
 import { PgPasswordModal } from "./components/PgPasswordModal";
 import { Sidebar } from "./components/Sidebar";
-import { WorkspaceArea } from "./components/WorkspaceArea";
+import { WorkspaceArea, type WorkspaceSelection } from "./components/WorkspaceArea";
 
 export function App() {
   const [version, setVersion] = useState<string>("loading");
@@ -18,12 +20,10 @@ export function App() {
     tabId: string;
     profile: ConnectionProfile;
     password?: string;
+    sshPassword?: string;
     error?: string;
   } | null>(null);
-  const [selectedTable, setSelectedTable] = useState<TableSelection | null>(null);
-  const [selectedDataset, setSelectedDataset] = useState<{ profileId: string; datasetName: string } | null>(null);
-  const [selectedRedisKey, setSelectedRedisKey] = useState<{ profileId: string; key: string } | null>(null);
-  const [selectedNeo4jQuery, setSelectedNeo4jQuery] = useState<{ profileId: string; cypher: string; nonce: string } | null>(null);
+  const [selections, setSelections] = useState<Record<string, WorkspaceSelection>>({});
 
   useEffect(() => {
     void appVersion().then(setVersion).catch(() => setVersion("unknown"));
@@ -74,6 +74,11 @@ export function App() {
   }
 
   function closeTab(id: string) {
+    const tab = tabs.find((tab) => tab.id === id);
+    if (tab?.type === "workspace" && tab.profile.ssh) {
+      void configureSsh(tab.profile.id, null).catch(() => {});
+    }
+    clearSelection(id);
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
       const next = prev.filter((t) => t.id !== id);
@@ -106,8 +111,11 @@ export function App() {
     openTab({ id: crypto.randomUUID(), type: "workspace", profile, unsaved: false });
   }
 
-  function handleOpenPgWithPassword(password: string) {
+  async function handleOpenPgWithPassword(password: string, sshPassword?: string) {
     if (!pendingOpenPg) return;
+    if (pendingOpenPg.ssh) {
+      await configureSsh(pendingOpenPg.id, sshPassword ?? null);
+    }
     openTab({
       id: crypto.randomUUID(),
       type: "workspace",
@@ -143,12 +151,16 @@ export function App() {
     setSavedProfiles(updated);
   }
 
-  function handleConnectNew(tabId: string, profile: ConnectionProfile, password?: string) {
+  function handleConnectNew(tabId: string, profile: ConnectionProfile, password?: string, sshPassword?: string) {
     // Don't open a workspace yet — wait for the user to choose Save or Skip
-    setPendingSave({ tabId, profile, password });
+    setPendingSave({ tabId, profile, password, sshPassword });
   }
 
-  async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile) {
+  async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile, sshPassword?: string) {
+    const open = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === updatedProfile.id);
+    if (open && (sshPassword || !updatedProfile.ssh)) {
+      await configureSsh(updatedProfile.id, updatedProfile.ssh ? sshPassword ?? null : null);
+    }
     const updated = await saveConnection(updatedProfile).catch(() => savedProfiles);
     setSavedProfiles(updated);
     // Close the edit tab and update the matching workspace tab if open
@@ -165,12 +177,13 @@ export function App() {
 
   async function handleSave(tabId: string, name: string) {
     if (!pendingSave) return;
-    const { password, profile } = pendingSave;
+    const { password, profile, sshPassword } = pendingSave;
     const profileToSave: ConnectionProfile = { ...profile, displayName: name };
 
     let updated: ConnectionProfile[];
     try {
       updated = await saveConnection(profileToSave);
+      if (profileToSave.ssh) await configureSsh(profileToSave.id, sshPassword ?? null);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message :
@@ -191,9 +204,17 @@ export function App() {
     setPendingSave(null);
   }
 
-  function handleSkipSave(tabId: string) {
+  async function handleSkipSave(tabId: string) {
     if (!pendingSave) return;
-    const { password, profile } = pendingSave;
+    const { password, profile, sshPassword } = pendingSave;
+    if (profile.ssh) {
+      try {
+        await configureSsh(profile.id, sshPassword ?? null);
+      } catch (error) {
+        setPendingSave((prev) => prev && { ...prev, error: extractApiError(error, "Could not set SSH credentials.") });
+        return;
+      }
+    }
     setTabs((prev) =>
       prev.map((t) =>
         t.id === tabId
@@ -209,34 +230,37 @@ export function App() {
     setPendingSave(null);
   }
 
-  function handleTableSelect(profile: ConnectionProfile, _tableId: string, schema: TableSchema) {
-    setSelectedTable({ profileId: profile.id, tableName: schema.name, object: schema.object });
-    setSelectedDataset(null);
-    setSelectedRedisKey(null);
-    setSelectedNeo4jQuery(null);
+  function clearSelection(tabId: string) {
+    setSelections((previous) => {
+      const next = { ...previous };
+      delete next[tabId];
+      return next;
+    });
   }
 
-  function handleDatasetSelect(_profile: ConnectionProfile, datasetId: string, _schema: LanceDbDatasetSchema) {
+  function selectInTab(profileId: string, selection: WorkspaceSelection) {
+    const tab = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === profileId);
+    if (tab) setSelections((previous) => ({ ...previous, [tab.id]: selection }));
+  }
+
+  function handleTableSelect(profile: ConnectionProfile, _tableId: string, schema: TableSchema) {
+    selectInTab(profile.id, { table: { profileId: profile.id, tableName: schema.name, object: schema.object } });
+  }
+
+  function handleDatasetSelect(profile: ConnectionProfile, datasetId: string, _schema: LanceDbDatasetSchema) {
     const datasetName = datasetId.startsWith("dataset:") ? datasetId.slice(8) : datasetId;
-    setSelectedDataset({ profileId: _profile.id, datasetName });
-    setSelectedTable(null);
-    setSelectedRedisKey(null);
-    setSelectedNeo4jQuery(null);
+    selectInTab(profile.id, { dataset: { profileId: profile.id, datasetName } });
   }
 
   function handleRedisKeySelect(profile: ConnectionProfile, key: string) {
-    setSelectedRedisKey({ profileId: profile.id, key });
-    setSelectedTable(null);
-    setSelectedDataset(null);
-    setSelectedNeo4jQuery(null);
+    selectInTab(profile.id, { redisKey: key });
   }
 
   function handleNeo4jQuerySelect(profile: ConnectionProfile, cypher: string) {
-    setSelectedNeo4jQuery({ profileId: profile.id, cypher, nonce: crypto.randomUUID() });
-    setSelectedTable(null);
-    setSelectedDataset(null);
-    setSelectedRedisKey(null);
+    selectInTab(profile.id, { neo4jQuery: { cypher, nonce: crypto.randomUUID() } });
   }
+
+  const activeSelection = activeTabId ? selections[activeTabId] : undefined;
 
   if (activeDbKind === null) {
     return (
@@ -264,12 +288,13 @@ export function App() {
         onDatasetSelect={handleDatasetSelect}
         onRedisKeySelect={handleRedisKeySelect}
         onNeo4jQuerySelect={handleNeo4jQuerySelect}
-        selectedTable={selectedTable}
-        selectedDataset={selectedDataset}
+        selectedTable={activeSelection?.table ?? null}
+        selectedDataset={activeSelection?.dataset ?? null}
       />
       {pendingOpenPg && (
         <PgPasswordModal
           profileName={pendingOpenPg.displayName}
+          useSsh={!!pendingOpenPg.ssh}
           onConfirm={handleOpenPgWithPassword}
           onCancel={() => setPendingOpenPg(null)}
         />
@@ -287,17 +312,14 @@ export function App() {
         onSave={handleSave}
         onSkipSave={handleSkipSave}
         onCancelSave={handleCancelSave}
-        selectedTable={selectedTable}
-        selectedDataset={selectedDataset}
-        selectedRedisKey={selectedRedisKey}
-        selectedNeo4jQuery={selectedNeo4jQuery}
-        onTablePreviewClose={() => {
-          setSelectedTable(null);
-          setSelectedDataset(null);
-          setSelectedRedisKey(null);
-          setSelectedNeo4jQuery(null);
-        }}
+        selections={selections}
+        onTablePreviewClose={clearSelection}
       />
     </main>
   );
+}
+
+
+function configureSsh(profileId: string, password: string | null): Promise<void> {
+  return invoke("configure_ssh_session", { profileId, password });
 }

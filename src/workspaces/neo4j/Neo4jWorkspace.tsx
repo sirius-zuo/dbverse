@@ -1,3 +1,5 @@
+import { QueryLibrary } from "../../components/QueryLibrary";
+import { recordExecutedQuery } from "../../api/queryLibrary";
 import { useState, useEffect, useCallback } from "react";
 import type { ConnectionProfile, Neo4jQueryResult } from "../../api/types";
 import { classifyCypherStatement } from "../../api/tauri";
@@ -46,8 +48,10 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
       }
       const res = await neo4jExecuteQuery(profile, initialPassword || null, cypherToRun);
       setResult(res);
+      void recordExecutedQuery(profile.id, cypherToRun, true).catch(() => {});
       setConnStatus("ok");
     } catch (err) {
+      void recordExecutedQuery(profile.id, cypherToRun, false).catch(() => {});
       setMessage(extractError(err));
       setConnStatus("error");
     } finally {
@@ -89,6 +93,7 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
         placeholder="MATCH (n) RETURN n LIMIT 25"
       />
       {message && <div className="error-banner">{message}</div>}
+      <QueryLibrary profileId={profile.id} draft={cypher} onOpen={setCypher} />
       <Neo4jResultView result={result} />
     </section>
   );
