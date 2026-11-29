@@ -93,6 +93,17 @@ describe("NewConnectionForm — sqlite", () => {
 });
 
 describe("NewConnectionForm — postgresql", () => {
+  it("saves a verified TLS profile with its optional trust root", async () => {
+    const onConnect = vi.fn();
+    render(<NewConnectionForm kind="postgresql" onConnect={onConnect} onCancel={vi.fn()} />);
+    await userEvent.selectOptions(screen.getByLabelText("SSL Mode"), "verifyFull");
+    await userEvent.type(screen.getByLabelText("CA certificate path"), "/tmp/db-ca.pem");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
+      config: expect.objectContaining({ sslMode: "verifyFull", tlsRootCertificate: "/tmp/db-ca.pem" }),
+    }), undefined);
+  });
+
   it("renders host, port, database, username, password, and ssl mode fields", () => {
     render(<NewConnectionForm kind="postgresql" onConnect={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByLabelText("Host")).toBeInTheDocument();

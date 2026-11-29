@@ -1,10 +1,10 @@
 # dbverse
 
-A fast, cross-platform desktop database explorer built with Rust and Tauri. Connect to SQLite, PostgreSQL, LanceDB (vector embeddings), and Redis from a single unified interface.
+A fast, cross-platform desktop database explorer built with Rust and Tauri. Connect to SQLite, PostgreSQL, LanceDB (vector embeddings), Redis, and Neo4j from one interface.
 
 ## Features
 
-- **Multi-database support** — SQLite (file-based), PostgreSQL (server-based), LanceDB (vector search), and Redis (in-memory key-value)
+- **Multi-database support** — SQLite, PostgreSQL, LanceDB, Redis, and Neo4j
 - **SQL safety guards** — Automatic statement classification (read-only, mutating, ambiguous) before execution
 - **Vector search** — Embed natural language queries with OpenAI and search LanceDB with nearest-neighbor indexing
 - **Redis browser** — Namespace tree sidebar, key preview for all data types (string, hash, list, set, zset, stream), TTL display, and command editor
@@ -134,9 +134,12 @@ cargo test                 # Rust unit tests only
 | Database | Connector | Features |
 |----------|-----------|----------|
 | **SQLite** | `rusqlite` | Query execution, schema discovery, paginated table/view browsing with sort and filter |
-| **PostgreSQL** | `tokio-postgres` | Async query execution, schema discovery, SSL support |
-| **LanceDB** | `lancedb` | Vector search with nearest-neighbor, OpenAI embedding integration, dataset browser |
+| **PostgreSQL** | `tokio-postgres` | Async query execution, schema discovery, TLS with optional hostname and certificate verification, exact numeric results |
+| **LanceDB** | `lancedb` | Paginated dataset browsing and nearest-neighbor search on the selected vector field with OpenAI-compatible embeddings |
 | **Redis** | `redis 0.27` | Key browser with namespace tree, all data types (string/hash/list/set/zset/stream), TTL, command editor |
+| **Neo4j** | `neo4rs` | Cypher editor, table and graph results, node and relationship inspector |
+
+For PostgreSQL, select **Require TLS and verify server identity** to verify the hostname and certificate. Enter a CA certificate path to trust a private CA, or leave it blank to use system trust roots.
 
 ## Extending dbverse
 
@@ -157,6 +160,8 @@ Run all tests at once:
 ```bash
 npm run check
 ```
+
+To run the PostgreSQL Phase 1 integration cases, set `DBVERSE_TEST_PG_URL` to a disposable TLS-only PostgreSQL instance with a certificate matching its URL hostname. Set `DBVERSE_TEST_PG_CA` to its private CA PEM file and `DBVERSE_TEST_PG_PLAIN_URL` to a separate disposable PostgreSQL instance with TLS disabled. Then run `cargo test --manifest-path src-tauri/Cargo.toml --lib pg_ -- --include-ignored`.
 
 ## License
 

@@ -1,176 +1,222 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, PostgresSslMode};
 use crate::result_model::{ResultColumn, ResultMetadata, ResultSet, Value, ValueType};
 
-pub fn build_connection_string(profile: &ConnectionProfile, password: Option<&str>) -> Option<String> {
+use crate::transport::{tls_client, Endpoint};
+use tokio_postgres::{config::SslMode, Client, Config};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PostgresOpenError {
+    #[error("Invalid PostgreSQL profile.")]
+    InvalidProfile,
+    #[error("Could not configure PostgreSQL TLS: {0}")]
+    Tls(#[from] std::io::Error),
+    #[error("Could not connect to PostgreSQL: {0}")]
+    Connect(#[from] tokio_postgres::Error),
+}
+
+fn connection_config<'a>(
+    profile: &'a ConnectionProfile,
+    password: Option<&str>,
+    endpoint: Option<&Endpoint>,
+) -> Result<(Config, PostgresSslMode, Option<&'a str>), PostgresOpenError> {
     let ConnectionConfig::Postgresql {
         host,
         port,
         database,
         username,
         ssl_mode,
+        tls_root_certificate,
     } = &profile.config
     else {
-        return None;
+        return Err(PostgresOpenError::InvalidProfile);
     };
-
-    let sslmode = match ssl_mode {
-        PostgresSslMode::Disable => "disable",
-        PostgresSslMode::Prefer => "prefer",
-        PostgresSslMode::Require => "require",
-    };
-
-    let mut parts = vec![
-        format!("host={host}"),
-        format!("port={port}"),
-        format!("dbname={database}"),
-        format!("user={username}"),
-        format!("sslmode={sslmode}"),
-    ];
-
-    if let Some(password) = password {
-        parts.push(format!("password={password}"));
+    let mut config = Config::new();
+    config
+        .host(endpoint.map_or(host.as_str(), |endpoint| endpoint.hostname.as_str()))
+        .port(endpoint.map_or(*port, |endpoint| endpoint.port))
+        .dbname(database)
+        .user(username)
+        .ssl_mode(match ssl_mode {
+            PostgresSslMode::Disable => SslMode::Disable,
+            PostgresSslMode::Prefer => SslMode::Prefer,
+            PostgresSslMode::Require | PostgresSslMode::VerifyFull => SslMode::Require,
+        });
+    if let Some(address) = endpoint.and_then(|endpoint| endpoint.dial_address) {
+        config.hostaddr(address);
     }
-
-    Some(parts.join(" "))
+    if let Some(password) = password {
+        config.password(password);
+    }
+    Ok((config, *ssl_mode, tls_root_certificate.as_deref()))
 }
 
-fn pg_value(row: &tokio_postgres::Row, index: usize) -> Value {
-    let type_name = row.columns()[index].type_().name();
-    match type_name {
-        // Text-like
-        "text" | "varchar" | "bpchar" | "char" | "name" | "citext" => row
-            .try_get::<_, Option<String>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Text)
-            .unwrap_or(Value::Null),
-
-        // Integers
-        "int8" | "bigint" | "bigserial" | "oid" => row
-            .try_get::<_, Option<i64>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Integer)
-            .unwrap_or(Value::Null),
-        "int4" | "int" | "integer" | "serial" => row
-            .try_get::<_, Option<i32>>(index)
-            .ok()
-            .flatten()
-            .map(|n| Value::Integer(n as i64))
-            .unwrap_or(Value::Null),
-        "int2" | "smallint" | "smallserial" => row
-            .try_get::<_, Option<i16>>(index)
-            .ok()
-            .flatten()
-            .map(|n| Value::Integer(n as i64))
-            .unwrap_or(Value::Null),
-
-        // Floats
-        "float8" | "float" | "double precision" => row
-            .try_get::<_, Option<f64>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Float)
-            .unwrap_or(Value::Null),
-        "float4" | "real" => row
-            .try_get::<_, Option<f32>>(index)
-            .ok()
-            .flatten()
-            .map(|n| Value::Float(n as f64))
-            .unwrap_or(Value::Null),
-
-        // Numeric/decimal — no native mapping; surface as text
-        "numeric" | "decimal" => row
-            .try_get::<_, Option<String>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Decimal)
-            .unwrap_or(Value::Null),
-
-        // Boolean
-        "bool" | "boolean" => row
-            .try_get::<_, Option<bool>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Boolean)
-            .unwrap_or(Value::Null),
-
-        // UUID
-        "uuid" => row
-            .try_get::<_, Option<uuid::Uuid>>(index)
-            .ok()
-            .flatten()
-            .map(|u| Value::Text(u.to_string()))
-            .unwrap_or(Value::Null),
-
-        // Timestamps
-        "timestamptz" => row
-            .try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(index)
-            .ok()
-            .flatten()
-            .map(|ts| Value::DateTime(ts.to_rfc3339()))
-            .unwrap_or(Value::Null),
-        "timestamp" => row
-            .try_get::<_, Option<chrono::NaiveDateTime>>(index)
-            .ok()
-            .flatten()
-            .map(|ts| Value::DateTime(ts.to_string()))
-            .unwrap_or(Value::Null),
-        "date" => row
-            .try_get::<_, Option<chrono::NaiveDate>>(index)
-            .ok()
-            .flatten()
-            .map(|d| Value::DateTime(d.to_string()))
-            .unwrap_or(Value::Null),
-        "time" | "timetz" => row
-            .try_get::<_, Option<chrono::NaiveTime>>(index)
-            .ok()
-            .flatten()
-            .map(|t| Value::DateTime(t.to_string()))
-            .unwrap_or(Value::Null),
-
-        // JSON
-        "json" | "jsonb" => row
-            .try_get::<_, Option<serde_json::Value>>(index)
-            .ok()
-            .flatten()
-            .map(Value::Json)
-            .unwrap_or(Value::Null),
-
-        // Unknown — show the type name so it's clear what's missing
-        other => Value::DatabaseSpecific(format!("<{other}>")),
+pub(crate) async fn open_postgres(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    endpoint: Option<&Endpoint>,
+) -> Result<(Client, tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>), PostgresOpenError> {
+    let (config, mode, ca_path) = connection_config(profile, password, endpoint)?;
+    if mode == PostgresSslMode::Disable {
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
+        return Ok((client, tokio::spawn(connection)));
     }
+
+    let tls = tls_client(mode == PostgresSslMode::VerifyFull, ca_path)?;
+    let (client, connection) = config
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
+        .await?;
+    Ok((client, tokio::spawn(connection)))
+}
+
+#[derive(Debug)]
+enum DecodeError {
+    Unsupported(String),
+    Invalid(String),
+}
+
+struct RawPgValue<'a>(&'a [u8]);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for RawPgValue<'a> {
+    fn from_sql(
+        _: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(raw))
+    }
+
+    fn accepts(_: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+}
+
+fn decode_pg_cell(row: &tokio_postgres::Row, index: usize) -> Result<Value, DecodeError> {
+    let column_type = row.columns()[index].type_();
+    let name = column_type.name();
+    let invalid = || DecodeError::Invalid(name.to_string());
+    let raw = row.try_get::<_, Option<RawPgValue>>(index).map_err(|_| invalid())?;
+    let Some(raw) = raw else {
+        return Ok(Value::Null);
+    };
+
+    macro_rules! decode {
+        ($type:ty, $map:expr) => {
+            row.try_get::<_, $type>(index).map($map).map_err(|_| invalid())
+        };
+    }
+    use tokio_postgres::types::Type;
+    match *column_type {
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => decode!(String, Value::Text),
+        Type::CHAR => decode!(i8, |value| Value::Integer(value.into())),
+        Type::INT2 => decode!(i16, |value| Value::Integer(value.into())),
+        Type::INT4 => decode!(i32, |value| Value::Integer(value.into())),
+        Type::INT8 => decode!(i64, Value::integer),
+        Type::OID => decode!(u32, |value| Value::Integer(value.into())),
+        Type::FLOAT4 => decode!(f32, |value| pg_float(value.into())),
+        Type::FLOAT8 => decode!(f64, pg_float),
+        Type::NUMERIC => decode_pg_numeric(raw.0).map(Value::Decimal).ok_or_else(invalid),
+        Type::BOOL => decode!(bool, Value::Boolean),
+        Type::UUID => decode!(uuid::Uuid, |value| Value::Text(value.to_string())),
+        Type::TIMESTAMPTZ => decode!(chrono::DateTime<chrono::Utc>, |value| {
+            Value::DateTime(value.to_rfc3339())
+        }),
+        Type::TIMESTAMP => decode!(chrono::NaiveDateTime, |value| Value::DateTime(value.to_string())),
+        Type::DATE => decode!(chrono::NaiveDate, |value| Value::DateTime(value.to_string())),
+        Type::TIME => decode!(chrono::NaiveTime, |value| Value::DateTime(value.to_string())),
+        Type::JSON | Type::JSONB => decode!(serde_json::Value, Value::Json),
+        Type::BYTEA => decode!(Vec<u8>, Value::Binary),
+        _ if name == "citext" => decode!(String, Value::Text),
+        _ => Err(DecodeError::Unsupported(name.to_string())),
+    }
+}
+
+fn pg_float(value: f64) -> Value {
+    if value.is_finite() {
+        Value::Float(value)
+    } else {
+        Value::DatabaseSpecific(value.to_string())
+    }
+}
+
+// PostgreSQL's binary numeric format stores base-10,000 digits with a signed
+// exponent for the first group and a separate scale for printed precision.
+fn decode_pg_numeric(bytes: &[u8]) -> Option<String> {
+    use std::fmt::Write;
+
+    let read = |offset| {
+        bytes.get(offset..offset + 2)
+            .and_then(|pair| <[u8; 2]>::try_from(pair).ok())
+            .map(u16::from_be_bytes)
+    };
+    let count = usize::from(read(0)?);
+    let weight = i32::from(i16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?));
+    let sign = read(4)?;
+    let scale = usize::from(read(6)?);
+    if bytes.len() != 8 + count * 2 || scale > 16_383 {
+        return None;
+    }
+    match sign {
+        0xC000 => return Some("NaN".into()),
+        0xD000 => return Some("Infinity".into()),
+        0xF000 => return Some("-Infinity".into()),
+        0x0000 | 0x4000 => {}
+        _ => return None,
+    }
+    let groups: Vec<u16> = (0..count).map(|index| read(8 + index * 2)).collect::<Option<_>>()?;
+    if groups.iter().any(|digit| *digit >= 10_000) {
+        return None;
+    }
+    let group = |exponent: i32| {
+        usize::try_from(weight - exponent).ok()
+            .and_then(|index| groups.get(index)).copied().unwrap_or(0)
+    };
+    let mut output = String::new();
+    if sign == 0x4000 {
+        output.push('-');
+    }
+    if weight < 0 || groups.is_empty() {
+        output.push('0');
+    } else {
+        write!(output, "{}", group(weight)).ok()?;
+        for exponent in (0..weight).rev() {
+            write!(output, "{:04}", group(exponent)).ok()?;
+        }
+    }
+    if scale > 0 {
+        output.push('.');
+        let stop = output.len() + scale;
+        for index in 1..=scale.div_ceil(4) {
+            write!(output, "{:04}", group(-(index as i32))).ok()?;
+        }
+        output.truncate(stop);
+    }
+    Some(output)
 }
 
 pub async fn execute_postgres_query(
-    connection_string: &str,
+    client: &Client,
     sql: &str,
 ) -> Result<ResultSet, tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(connection_string, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-
-    let rows = client.query(sql, &[]).await?;
-    let columns = rows
-        .first()
-        .map(|row| {
-            row.columns()
-                .iter()
-                .map(|column| ResultColumn {
-                    name: column.name().to_string(),
-                    value_type: ValueType::DatabaseSpecific,
-                    database_type: Some(column.type_().name().to_string()),
-                })
-                .collect::<Vec<_>>()
+    let statement = client.prepare(sql).await?;
+    let columns = statement
+        .columns()
+        .iter()
+        .map(|column| ResultColumn {
+            name: column.name().to_string(),
+            value_type: ValueType::DatabaseSpecific,
+            database_type: Some(column.type_().name().to_string()),
         })
-        .unwrap_or_default();
+        .collect();
+    let rows = client.query(&statement, &[]).await?;
 
     let values: Vec<Vec<Value>> = rows
         .iter()
         .map(|row| {
             (0..row.len())
-                .map(|index| pg_value(row, index))
+                .map(|index| match decode_pg_cell(row, index) {
+                    Ok(value) => value,
+                    Err(DecodeError::Unsupported(name)) => Value::Unsupported(name),
+                    Err(DecodeError::Invalid(name)) => Value::Undecodable(name),
+                })
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -189,67 +235,129 @@ pub async fn execute_postgres_query(
 
 #[cfg(test)]
 mod tests {
-    use super::build_connection_string;
-    use crate::domain::{ConnectionConfig, ConnectionProfile, DatabaseKind, PostgresSslMode};
-    use uuid::Uuid;
+    use super::*;
+    use crate::{domain::DatabaseKind, test_support};
 
-    #[test]
-    fn builds_connection_string_without_password_in_profile() {
-        let profile = ConnectionProfile {
-            id: Uuid::new_v4(),
-            display_name: "Local".to_string(),
+    fn fixture_profile(
+        config: &Config,
+        mode: PostgresSslMode,
+        ca: Option<String>,
+    ) -> ConnectionProfile {
+        let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+            panic!("fixture must use TCP");
+        };
+        ConnectionProfile {
+            id: uuid::Uuid::new_v4(),
+            display_name: "Disposable PostgreSQL fixture".into(),
             kind: DatabaseKind::Postgresql,
             config: ConnectionConfig::Postgresql {
-                host: "localhost".to_string(),
-                port: 5432,
-                database: "postgres".to_string(),
-                username: "postgres".to_string(),
-                ssl_mode: PostgresSslMode::Prefer,
+                host: host.clone(),
+                port: config.get_ports()[0],
+                database: config.get_dbname().expect("fixture database").into(),
+                username: config.get_user().expect("fixture username").into(),
+                ssl_mode: mode,
+                tls_root_certificate: ca,
             },
             secret_refs: vec![],
             last_used_at: None,
-        };
+        }
+    }
 
-        let conn = build_connection_string(&profile, Some("secret")).expect("conn string");
-        assert!(conn.contains("host=localhost"));
-        assert!(conn.contains("password=secret"));
+    #[tokio::test]
+    #[ignore = "requires disposable TLS and plaintext PostgreSQL fixtures"]
+    async fn pg_tls_profile() {
+        let tls = test_support::required_env("DBVERSE_TEST_PG_URL").parse::<Config>()
+            .expect("invalid TLS fixture URL");
+        let plain = test_support::required_env("DBVERSE_TEST_PG_PLAIN_URL").parse::<Config>()
+            .expect("invalid plaintext fixture URL");
+        let ca = test_support::required_env("DBVERSE_TEST_PG_CA");
+        let tls_password = tls.get_password().map(|password| std::str::from_utf8(password).unwrap());
+        let plain_password = plain.get_password().map(|password| std::str::from_utf8(password).unwrap());
+        let verified = fixture_profile(&tls, PostgresSslMode::VerifyFull, Some(ca));
+
+        let (client, _driver) = open_postgres(&verified, tls_password, None).await
+            .expect("the matching certificate should verify");
+        let query = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+        assert_eq!(execute_postgres_query(&client, query).await.unwrap().rows,
+            vec![vec![Value::Boolean(true)]]);
+
+        let tokio_postgres::config::Host::Tcp(host) = &tls.get_hosts()[0] else {
+            panic!("fixture must use TCP");
+        };
+        let dial = tokio::net::lookup_host((host.as_str(), tls.get_ports()[0]))
+            .await.unwrap().find(|address| address.is_ipv4()).expect("IPv4 fixture").ip();
+        let wrong = Endpoint {
+            hostname: "wrong.invalid".into(),
+            port: tls.get_ports()[0],
+            dial_address: Some(dial),
+        };
+        assert!(open_postgres(&verified, tls_password, Some(&wrong)).await.is_err());
+
+        let untrusted = fixture_profile(&tls, PostgresSslMode::VerifyFull, None);
+        assert!(open_postgres(&untrusted, tls_password, None).await.is_err());
+
+        for mode in [PostgresSslMode::Prefer, PostgresSslMode::Require] {
+            let profile = fixture_profile(&tls, mode, None);
+            let (client, _driver) = open_postgres(&profile, tls_password, None).await.unwrap();
+            assert_eq!(execute_postgres_query(&client, query).await.unwrap().rows,
+                vec![vec![Value::Boolean(true)]]);
+        }
+        for mode in [PostgresSslMode::Require, PostgresSslMode::VerifyFull] {
+            let profile = fixture_profile(&plain, mode, None);
+            assert!(open_postgres(&profile, plain_password, None).await.is_err());
+        }
+        for mode in [PostgresSslMode::Disable, PostgresSslMode::Prefer] {
+            let profile = fixture_profile(&plain, mode, None);
+            let (client, _driver) = open_postgres(&profile, plain_password, None).await.unwrap();
+            assert_eq!(execute_postgres_query(&client, query).await.unwrap().rows,
+                vec![vec![Value::Boolean(false)]]);
+        }
     }
 
     #[test]
-    fn returns_none_for_non_postgres_profile() {
-        let profile = ConnectionProfile {
-            id: Uuid::new_v4(),
-            display_name: "SQLite".to_string(),
-            kind: DatabaseKind::Sqlite,
-            config: ConnectionConfig::Sqlite {
-                path: "/tmp/test.db".to_string(),
-            },
-            secret_refs: vec![],
-            last_used_at: None,
-        };
-
-        assert!(build_connection_string(&profile, None).is_none());
+    fn pg_legacy_ssl_modes_round_trip() {
+        for mode in ["disable", "prefer", "require"] {
+            let original = serde_json::json!({
+                "kind": "postgresql", "host": "localhost", "port": 5432,
+                "database": "my db", "username": "my user", "sslMode": mode
+            });
+            let config: ConnectionConfig = serde_json::from_value(original.clone()).unwrap();
+            assert_eq!(serde_json::to_value(config).unwrap(), original);
+        }
+        let config = Config::new().host("localhost").port(5432)
+            .dbname("my db").user("my user").clone();
+        let profile = fixture_profile(&config, PostgresSslMode::Require, None);
+        let (config, _, _) = connection_config(&profile, Some("secret with spaces"), None).unwrap();
+        assert_eq!(config.get_password(), Some(b"secret with spaces".as_slice()));
+        assert_eq!(config.get_dbname(), Some("my db"));
+        assert_eq!(config.get_user(), Some("my user"));
     }
 
-    #[test]
-    fn omits_password_when_none() {
-        let profile = ConnectionProfile {
-            id: Uuid::new_v4(),
-            display_name: "Local".to_string(),
-            kind: DatabaseKind::Postgresql,
-            config: ConnectionConfig::Postgresql {
-                host: "localhost".to_string(),
-                port: 5432,
-                database: "app".to_string(),
-                username: "dbverse".to_string(),
-                ssl_mode: PostgresSslMode::Disable,
-            },
-            secret_refs: vec![],
-            last_used_at: None,
-        };
-
-        let conn = build_connection_string(&profile, None).expect("conn string");
-        assert!(conn.contains("sslmode=disable"));
-        assert!(!conn.contains("password"));
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL fixture"]
+    async fn pg_value_fidelity() {
+        let config = test_support::required_env("DBVERSE_TEST_PG_URL")
+            .parse::<Config>().expect("invalid PostgreSQL fixture URL");
+        let password = config.get_password().map(|password| std::str::from_utf8(password).unwrap());
+        let profile = fixture_profile(&config, PostgresSslMode::Require, None);
+        let (client, _driver) = open_postgres(&profile, password, None).await.unwrap();
+        let sql = "select 123456789012345678901234567890.00100::numeric as exact, \
+            9007199254740993::bigint as large, null::numeric as unset, point(1,2) as unsupported, \
+            null::point as unset_point, '-0.00000001200'::numeric as small, 'NaN'::numeric as special";
+        let result = execute_postgres_query(&client, sql).await.unwrap();
+        assert_eq!(serde_json::to_value(&result.rows[0]).unwrap(), serde_json::json!([
+            {"type":"decimal","value":"123456789012345678901234567890.00100"},
+            {"type":"integerText","value":"9007199254740993"},
+            {"type":"null"},
+            {"type":"unsupported","value":"point"},
+            {"type":"null"},
+            {"type":"decimal","value":"-0.00000001200"},
+            {"type":"decimal","value":"NaN"}
+        ]));
+        let empty = execute_postgres_query(&client, "select 1::numeric as amount where false")
+            .await.unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.columns[0].name, "amount");
+        assert_eq!(empty.columns[0].database_type.as_deref(), Some("numeric"));
     }
 }

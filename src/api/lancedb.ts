@@ -37,6 +37,13 @@ export function listLanceDbDatasets(
   return invoke<string[]>("lancedb_list_datasets", { path });
 }
 
+export function describeLanceDbVectors(
+  path: string,
+  table: string,
+): Promise<Array<{ name: string; dimension: number }>> {
+  return invoke("lancedb_describe_vectors", { path, table });
+}
+
 export function queryLanceDbDataset(
   request: LanceDbQueryRequest
 ): Promise<[LanceDbDatasetInfo, ResultSet]> {

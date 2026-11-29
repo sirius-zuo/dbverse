@@ -6,6 +6,102 @@ use serde::{Deserialize, Serialize};
 
 use crate::result_model::{ResultColumn, ResultMetadata, ResultSet, Value, ValueType};
 
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, sync::Arc};
+
+    use arrow_array::types::Float32Type;
+
+    use super::*;
+
+    async fn write_rows(db: &lancedb::Connection, name: &str, batch: RecordBatch) {
+        let schema = batch.schema();
+        if batch.num_rows() == 0 {
+            db.create_empty_table(name, schema).execute().await.unwrap();
+        } else {
+            db.create_table(name, batch).execute().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lance_page_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let db = lancedb::connect(path).execute().await.unwrap();
+        for (name, size) in [("large", 101), ("empty", 0)] {
+            let ids = Arc::new(Int64Array::from_iter_values(0..size));
+            write_rows(&db, name, RecordBatch::try_from_iter([("id", ids as _)]).unwrap()).await;
+        }
+        let mut ids = HashSet::new();
+        for (offset, size) in [(0, 50), (50, 50), (100, 1)] {
+            let (info, page) = query_lancedb_dataset(page_request(path, "large", offset))
+                .await.unwrap();
+            assert_eq!(info.row_count, 101);
+            assert_eq!(page.rows.len(), size);
+            for row in page.rows {
+                let [Value::Integer(id)] = row.as_slice() else {
+                    panic!("expected integer IDs");
+                };
+                assert!(ids.insert(*id));
+            }
+        }
+        assert_eq!(ids, (0_i64..101).collect::<HashSet<_>>());
+        let (info, page) = query_lancedb_dataset(page_request(path, "empty", 0)).await.unwrap();
+        assert_eq!(info.row_count, 0);
+        assert!(page.rows.is_empty());
+    }
+
+    fn page_request(path: &str, name: &str, offset: usize) -> LanceDbQueryRequest {
+        LanceDbQueryRequest {
+            path: path.into(),
+            table: name.into(),
+            offset,
+            limit: 50,
+            sort_column: None,
+            sort_direction: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn lance_vector_field() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let db = lancedb::connect(path).execute().await.unwrap();
+        let list = |values: [f32; 2]| -> Arc<dyn Array> {
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                values.map(|x| Some([Some(x), Some(0.0)])), 2,
+            ))
+        };
+        let data = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1, 2])) as Arc<dyn Array>),
+            ("first_vector", list([0.0, 5.0])),
+            ("second_vector", list([5.0, 0.0])),
+        ]).unwrap();
+        write_rows(&db, "vectors", data).await;
+        let mut request = LanceSearchRequest {
+            path: path.into(),
+            table: "vectors".into(),
+            vector_field: "first_vector".into(),
+            vector: vec![0.0, 0.0],
+            top_k: 1,
+        };
+        for (field, id) in [("first_vector", 1), ("second_vector", 2)] {
+            request.vector_field = field.into();
+            let result = search_lancedb(request.clone()).await.unwrap();
+            assert_eq!(result.rows[0][0], Value::Integer(id));
+        }
+        request.top_k = 2;
+        assert_eq!(search_lancedb(request.clone()).await.unwrap().rows.len(), 2);
+        for field in ["unknown", "id"] {
+            request.vector_field = field.into();
+            assert!(search_lancedb(request.clone()).await.unwrap_err().to_string().contains(field));
+        }
+        request.vector_field = "first_vector".into();
+        request.vector.pop();
+        assert!(search_lancedb(request).await.unwrap_err().to_string().contains("dimension"));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanceDbDatasetInfo {
@@ -60,30 +156,20 @@ pub async fn query_lancedb_dataset(
         .map(|f| f.data_type().to_string())
         .collect();
 
-    // Fetch all data (lancedb 0.30 doesn't support server-side offset efficiently)
-    let query = table.query();
-    let batches: Vec<RecordBatch> = query
+    let total_rows = table.count_rows(None).await?;
+    let batches = table.query()
+        .offset(request.offset)
         .limit(request.limit)
         .execute()
         .await?
-        .try_collect()
+        .try_collect::<Vec<RecordBatch>>()
         .await?;
-
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-
-    // Apply client-side offset by slicing
-    let offset_batches = slice_batches(batches, request.offset, request.limit);
-    let displayed_rows = offset_batches.iter().map(|b| b.num_rows()).sum::<usize>();
-
+    let displayed_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let start = if displayed_rows == 0 { 0 } else { request.offset + 1 };
+    let end = if displayed_rows == 0 { 0 } else { request.offset + displayed_rows };
     let result_set = record_batches_to_result_set(
-        offset_batches,
-        Some(format!(
-            "Queried dataset `{}`. Showing rows {}-{} of {}.",
-            request.table,
-            request.offset.saturating_add(1),
-            (request.offset + displayed_rows).min(total_rows),
-            total_rows
-        )),
+        batches,
+        Some(format!("Queried dataset `{}`. Showing rows {start}-{end} of {total_rows}.", request.table)),
     );
 
     let dataset_info = LanceDbDatasetInfo {
@@ -96,28 +182,33 @@ pub async fn query_lancedb_dataset(
     Ok((dataset_info, result_set))
 }
 
-/// Slice record batches starting from `offset` up to `max_rows`.
-fn slice_batches(batches: Vec<RecordBatch>, offset: usize, max_rows: usize) -> Vec<RecordBatch> {
-    let mut remaining = max_rows;
-    let mut result = Vec::new();
-    let mut skip = offset;
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanceVectorInfo {
+    name: String,
+    dimension: i32,
+}
 
-    for batch in batches {
-        if skip >= batch.num_rows() {
-            skip -= batch.num_rows();
-            continue;
+fn vector_dimension(data_type: &DataType) -> Option<i32> {
+    match data_type {
+        DataType::FixedSizeList(item, dimension)
+            if matches!(item.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64) =>
+        {
+            Some(*dimension)
         }
-        let start = skip;
-        let take = remaining.min(batch.num_rows() - start);
-        result.push(batch.slice(start, take));
-        remaining -= take;
-        if remaining <= 0 {
-            break;
-        }
-        skip = 0;
+        _ => None,
     }
+}
 
-    result
+pub async fn describe_vectors(path: &str, table: &str) -> Result<Vec<LanceVectorInfo>, lancedb::Error> {
+    let db = lancedb::connect(path).execute().await?;
+    let table = db.open_table(table).execute().await?;
+    Ok(table.schema().await?.fields().iter().filter_map(|field| {
+        Some(LanceVectorInfo {
+            name: field.name().clone(),
+            dimension: vector_dimension(field.data_type())?,
+        })
+    }).collect())
 }
 
 pub async fn search_lancedb(
@@ -128,9 +219,24 @@ pub async fn search_lancedb(
         .open_table(&request.table)
         .execute()
         .await?;
+    let schema = table.schema().await?;
+    let dimension = schema.field_with_name(&request.vector_field).ok()
+        .and_then(|field| vector_dimension(field.data_type()))
+        .ok_or_else(|| lancedb::Error::InvalidInput {
+            message: format!("Field `{}` is missing or is not a vector column.", request.vector_field),
+        })?;
+    if request.vector.len() != dimension as usize {
+        return Err(lancedb::Error::InvalidInput {
+            message: format!(
+                "Vector field `{}` requires dimension {dimension}. The embedding has dimension {}.",
+                request.vector_field, request.vector.len()
+            ),
+        });
+    }
     let batches = table
         .query()
         .nearest_to(request.vector.as_slice())?
+        .column(&request.vector_field)
         .limit(request.top_k)
         .execute()
         .await?

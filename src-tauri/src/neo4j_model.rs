@@ -100,7 +100,8 @@ fn value_to_json(value: Value) -> serde_json::Value {
         Value::Boolean(b) => serde_json::Value::Bool(b),
         Value::Integer(i) => serde_json::json!(i),
         Value::Float(f) => serde_json::json!(f),
-        Value::Decimal(s) | Value::Text(s) | Value::DateTime(s) | Value::DatabaseSpecific(s) => {
+        Value::Decimal(s) | Value::IntegerText(s) | Value::Text(s) | Value::DateTime(s)
+        | Value::DatabaseSpecific(s) | Value::Unsupported(s) | Value::Undecodable(s) => {
             serde_json::Value::String(s)
         }
         Value::Json(j) => j,
@@ -211,7 +212,7 @@ fn value_type_of(value: &Value) -> ValueType {
     match value {
         Value::Null => ValueType::Null,
         Value::Boolean(_) => ValueType::Boolean,
-        Value::Integer(_) => ValueType::Integer,
+        Value::Integer(_) | Value::IntegerText(_) => ValueType::Integer,
         Value::Float(_) => ValueType::Float,
         Value::Decimal(_) => ValueType::Decimal,
         Value::Text(_) => ValueType::Text,
@@ -219,7 +220,7 @@ fn value_type_of(value: &Value) -> ValueType {
         Value::Json(_) => ValueType::Json,
         Value::Binary(_) => ValueType::Binary,
         Value::Vector(_) => ValueType::Vector,
-        Value::DatabaseSpecific(_) => ValueType::DatabaseSpecific,
+        Value::DatabaseSpecific(_) | Value::Unsupported(_) | Value::Undecodable(_) => ValueType::DatabaseSpecific,
     }
 }
 

@@ -1,6 +1,6 @@
 export type DatabaseKind = "sqlite" | "postgresql" | "lancedb" | "redis" | "neo4j";
 
-export type PostgresSslMode = "disable" | "prefer" | "require";
+export type PostgresSslMode = "disable" | "prefer" | "require" | "verifyFull";
 
 export type Neo4jScheme = "bolt" | "boltSecure" | "neo4jRouting" | "neo4jRoutingSecure";
 
@@ -13,6 +13,7 @@ export type ConnectionConfig =
       database: string;
       username: string;
       sslMode: PostgresSslMode;
+      tlsRootCertificate?: string;
     }
   | { kind: "lancedb"; path: string }
   | {
@@ -108,6 +109,7 @@ export type ResultValue =
   | { type: "null" }
   | { type: "boolean"; value: boolean }
   | { type: "integer"; value: number }
+  | { type: "integerText"; value: string }
   | { type: "float"; value: number }
   | { type: "decimal"; value: string }
   | { type: "text"; value: string }
@@ -115,7 +117,9 @@ export type ResultValue =
   | { type: "json"; value: unknown }
   | { type: "binary"; value: number[] }
   | { type: "vector"; value: number[] }
-  | { type: "databaseSpecific"; value: string };
+  | { type: "databaseSpecific"; value: string }
+  | { type: "unsupported"; value: string }
+  | { type: "undecodable"; value: string };
 
 export interface ResultMetadata {
   rowCount: number;

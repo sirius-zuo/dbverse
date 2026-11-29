@@ -7,6 +7,8 @@ interface ResultGridProps {
 
 function renderValue(value: ResultValue): string {
   if (value.type === "null") return "NULL";
+  if (value.type === "unsupported") return `Unsupported type: ${value.value}`;
+  if (value.type === "undecodable") return `Could not decode: ${value.value}`;
   if (value.type === "json") return JSON.stringify(value.value);
   if (value.type === "binary") return `<${value.value.length} bytes>`;
   if (value.type === "vector")
@@ -17,15 +19,7 @@ function renderValue(value: ResultValue): string {
 }
 
 function copyValue(value: ResultValue): void {
-  if (value.type === "null") {
-    navigator.clipboard.writeText("NULL");
-    return;
-  }
-  if (value.type === "binary") {
-    navigator.clipboard.writeText(`<${value.value.length} bytes>`);
-    return;
-  }
-  navigator.clipboard.writeText(String(value.value));
+  navigator.clipboard.writeText(value.type === "vector" ? JSON.stringify(value.value) : renderValue(value));
 }
 
 export function ResultGrid({ result }: ResultGridProps) {

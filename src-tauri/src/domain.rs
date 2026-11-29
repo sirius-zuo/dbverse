@@ -42,6 +42,8 @@ pub enum ConnectionConfig {
         username: String,
         #[serde(rename = "sslMode")]
         ssl_mode: PostgresSslMode,
+        #[serde(rename = "tlsRootCertificate", default, skip_serializing_if = "Option::is_none")]
+        tls_root_certificate: Option<String>,
     },
     Lancedb { path: String },
     Redis {
@@ -67,6 +69,7 @@ pub enum PostgresSslMode {
     Disable,
     Prefer,
     Require,
+    VerifyFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +163,7 @@ mod tests {
             database: "app".to_string(),
             username: "admin".to_string(),
             ssl_mode: PostgresSslMode::Prefer,
+            tls_root_certificate: None,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"sslMode\""), "expected camelCase sslMode, got: {json}");

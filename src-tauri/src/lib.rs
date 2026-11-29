@@ -8,6 +8,9 @@ pub mod query_safety;
 pub mod redis_model;
 pub mod result_model;
 pub mod sqlite_schema;
+mod transport;
+#[cfg(test)]
+mod test_support;
 
 use connectors::sqlite::SqliteConnector;
 
@@ -133,18 +136,17 @@ async fn postgres_execute_query(
     password: Option<String>,
     sql: String,
 ) -> Result<result_model::ResultSet, AppRuntimeError> {
-    let connection_string = connectors::postgres::build_connection_string(&profile, password.as_deref())
-        .ok_or_else(|| {
-            AppRuntimeError::User(errors::AppError {
-                category: errors::AppErrorCategory::ConnectionFailed,
-                message: "Invalid PostgreSQL profile.".to_string(),
-                recovery_hint: Some("Check host, port, database, and username.".to_string()),
-                technical_details: None,
-                operation_id: None,
-            })
-        })?;
+    let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
+        .await
+        .map_err(|error| AppRuntimeError::User(errors::AppError {
+            category: errors::AppErrorCategory::ConnectionFailed,
+            message: error.to_string(),
+            recovery_hint: Some("Check the connection settings and TLS mode.".to_string()),
+            technical_details: std::error::Error::source(&error).map(ToString::to_string),
+            operation_id: None,
+        }))?;
 
-    connectors::postgres::execute_postgres_query(&connection_string, &sql).await.map_err(|error| {
+    connectors::postgres::execute_postgres_query(&client, &sql).await.map_err(|error| {
         AppRuntimeError::User(errors::AppError {
             category: errors::AppErrorCategory::QueryError,
             message: "PostgreSQL query failed.".to_string(),
@@ -188,6 +190,22 @@ async fn lancedb_list_datasets(path: String) -> Result<Vec<String>, AppRuntimeEr
                 operation_id: None,
             })
         })
+}
+
+#[tauri::command]
+async fn lancedb_describe_vectors(
+    path: String,
+    table: String,
+) -> Result<Vec<connectors::lancedb::LanceVectorInfo>, AppRuntimeError> {
+    connectors::lancedb::describe_vectors(&path, &table).await.map_err(|error| {
+        AppRuntimeError::User(errors::AppError {
+            category: errors::AppErrorCategory::QueryError,
+            message: "Could not read vector fields.".into(),
+            recovery_hint: Some("Check the database path and table name.".into()),
+            technical_details: Some(error.to_string()),
+            operation_id: None,
+        })
+    })
 }
 
 #[tauri::command]
@@ -485,6 +503,7 @@ pub fn run() {
             embed_text_openai,
             search_lancedb,
             lancedb_list_datasets,
+            lancedb_describe_vectors,
             lancedb_query_dataset,
             redis_execute_command,
             redis_scan_keys,

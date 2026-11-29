@@ -30,6 +30,9 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
   const [sslMode, setSslMode] = useState<PostgresSslMode>(
     initCfg?.kind === "postgresql" ? initCfg.sslMode : "prefer"
   );
+  const [tlsRootCertificate, setTlsRootCertificate] = useState(
+    initCfg?.kind === "postgresql" ? initCfg.tlsRootCertificate ?? "" : ""
+  );
   const [pgPassword, setPgPassword] = useState("");
   const [redisHost, setRedisHost] = useState(
     initCfg?.kind === "redis" ? initCfg.host : "127.0.0.1"
@@ -95,6 +98,9 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
           database: database.trim(),
           username: username.trim(),
           sslMode,
+          ...(sslMode === "verifyFull" && tlsRootCertificate.trim()
+            ? { tlsRootCertificate: tlsRootCertificate.trim() }
+            : {}),
         },
         secretRefs: initialProfile?.secretRefs ?? [],
         lastUsedAt: null,
@@ -234,11 +240,22 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
               value={sslMode}
               onChange={(e) => setSslMode(e.target.value as PostgresSslMode)}
             >
-              <option value="disable">disable</option>
-              <option value="prefer">prefer</option>
-              <option value="require">require</option>
+              <option value="disable">Disable TLS</option>
+              <option value="prefer">Prefer TLS (identity unverified)</option>
+              <option value="require">Require TLS (identity unverified)</option>
+              <option value="verifyFull">Require TLS and verify server identity</option>
             </select>
           </label>
+          {sslMode === "verifyFull" && (
+            <label className="field-label">
+              CA certificate path
+              <input
+                value={tlsRootCertificate}
+                onChange={(event) => setTlsRootCertificate(event.target.value)}
+                placeholder="Optional PEM file"
+              />
+            </label>
+          )}
         </>
       )}
 
