@@ -1,8 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ConnectionProfile, Neo4jGraphData, Neo4jQueryResult } from "./types";
+import type { ResultPage } from "./session";
 
 export type Neo4jNeighborPage = Neo4jGraphData & { nextCursor: string | null };
 export type ExpandNeo4jNeighbors = (nodeId: string, cursor: string | null) => Promise<Neo4jNeighborPage>;
+
+export function neo4jCapturedPage(owner: string, result: string, start: number, limit = 100): Promise<ResultPage> {
+  return invoke("captured_preview_page", { owner, result, start, limit });
+}
 
 export function neo4jExpandNeighbors(
   profile: ConnectionProfile,

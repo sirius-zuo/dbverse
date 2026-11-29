@@ -87,20 +87,26 @@ where
     /// acknowledging DONE token (with the `DONE_ATTN` status bit set) is
     /// received, per MS-TDS section 2.2.1.6. Returns that DONE token so the
     /// connection is left clean and ready for reuse.
-    pub(crate) async fn flush_done_attention(self) -> crate::Result<Option<TokenDone>> {
+    pub(crate) async fn flush_done_attention(self) -> crate::Result<(Option<TokenDone>, bool)> {
         let mut stream = self.try_unfold();
+        let mut completed = false;
 
         loop {
             match stream.try_next().await? {
-                Some(ReceivedToken::Done(token))
-                | Some(ReceivedToken::DoneProc(token))
-                | Some(ReceivedToken::DoneInProc(token))
-                    if token.is_attention() =>
-                {
-                    return Ok(Some(token));
+                Some(ReceivedToken::Done(token)) if token.is_attention() => {
+                    return Ok((Some(token), completed));
+                }
+                Some(ReceivedToken::DoneProc(token)) if token.is_attention() => {
+                    return Ok((Some(token), completed));
+                }
+                Some(ReceivedToken::DoneInProc(token)) if token.is_attention() => {
+                    return Ok((Some(token), completed));
+                }
+                Some(ReceivedToken::Done(token)) => {
+                    completed |= token.is_successful_final();
                 }
                 Some(_) => (),
-                None => return Ok(None),
+                None => return Ok((None, completed)),
             }
         }
     }

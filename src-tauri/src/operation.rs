@@ -221,8 +221,21 @@ impl Operation {
         Ok(())
     }
 
+    pub(crate) fn update_columns(&self, columns: Vec<ResultColumn>) {
+        if let Some(result) = self.record.lock().expect("operation record").result.as_mut() {
+            result.columns = columns;
+        }
+    }
+
     pub(crate) fn set_progress(&self, rows: usize) {
         self.record.lock().expect("operation record").status.fetched_rows = rows;
+    }
+
+    pub(crate) fn discard_result(&self) {
+        let mut record = self.record.lock().expect("operation record");
+        record.status.result_id = None;
+        record.status.fetched_rows = 0;
+        record.result = None;
     }
 
     pub(crate) fn finish(

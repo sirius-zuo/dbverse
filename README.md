@@ -146,7 +146,7 @@ For PostgreSQL, select **Require TLS and verify server identity** to verify the 
 
 Redis, MySQL, MariaDB, and SQL Server also offer verified TLS with an optional CA file. For an SSH bastion, enable **Use SSH tunnel** and enter the bastion host, port, username and its trusted SHA256 host-key fingerprint. Enter the SSH password separately from the database password when opening the profile. The database host is resolved from the bastion and remains the identity checked by verified TLS. SQL Server uses SQL authentication.
 
-The vendored Tiberius-ng 0.13.1 source includes its MIT and Apache licenses. Its cancellation drain reads across TDS message boundaries until SQL Server acknowledges Stop.
+The vendored Tiberius-ng 0.13.1 source includes its MIT and Apache licenses. Its cancellation drain reads across TDS message boundaries and distinguishes a completed request from a Stop acknowledgement. The vendored neo4rs 0.8.0 source includes its MIT license and exposes Bolt projection order for paged Cypher table results, including queries that return zero rows.
 
 SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you switch tabs. Open **History and saved queries** to search execution history or save a named query. In SQL editors, **Run** or Ctrl/Cmd+Enter executes the selection or the statement at the cursor. Completion uses the connected database's visible catalog.
 

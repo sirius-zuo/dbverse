@@ -747,6 +747,10 @@ async fn remote_worker(
                 let operation = work.operation;
                 match result {
                     Ok(affected) => operation.finish(OperationState::Completed, affected, None),
+                    Err(error @ RemoteError::CompletedBeforeStop) => {
+                        operation.discard_result();
+                        operation.finish(OperationState::Completed, None, Some(error.to_string()));
+                    }
                     Err(RemoteError::Cancelled) => operation.finish(OperationState::Cancelled, None, None),
                     Err(error @ RemoteError::Unknown(_)) =>
                         operation.finish(OperationState::Unknown, None, Some(error.to_string())),

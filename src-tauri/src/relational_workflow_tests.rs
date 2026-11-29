@@ -21,7 +21,7 @@ const EXACT: &str = "1234567890123456789012345678.1234567890";
 const UNICODE: &str = "你好 – Héllo";
 const POLL: Duration = Duration::from_millis(10);
 
-fn profile(kind: DatabaseKind) -> (ConnectionProfile, String) {
+pub(crate) fn profile(kind: DatabaseKind) -> (ConnectionProfile, String) {
     let tls = Some(TlsConfig {
         root_certificate: Some(required_env("DBVERSE_TEST_PG_CA")),
     });
@@ -630,4 +630,118 @@ async fn relational_workflows_mariadb() {
 #[ignore = "requires disposable SQL Server TLS and SSH server fixtures"]
 async fn relational_contract_sqlserver() {
     exercise(DatabaseKind::Sqlserver).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable SQL Server TLS fixture"]
+async fn relational_contract_sqlserver_catalog_and_snapshot() {
+    let (profile, password) = profile(DatabaseKind::Sqlserver);
+    let ConnectionConfig::Sqlserver { database, .. } = &profile.config else {
+        unreachable!();
+    };
+    let mut client = Client::open(&profile, Some(&password)).await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let name = format!("t_{suffix}");
+    let view_name = format!("v_{suffix}");
+    let table = format!("[dbo].[{name}]");
+    let view = format!("[dbo].[{view_name}]");
+    client
+        .command(&format!(
+            "CREATE TABLE {table} (
+        id int NOT NULL PRIMARY KEY,
+        serial_no int IDENTITY(10,5) NOT NULL,
+        label nvarchar(40) COLLATE Latin1_General_100_CI_AS NOT NULL UNIQUE,
+        active bit NOT NULL,
+        cost decimal(28,9) NOT NULL CHECK (cost >= 0),
+        computed AS (cost * 2) PERSISTED)"
+        ))
+        .await
+        .unwrap();
+    client
+        .command(&format!(
+            "CREATE VIEW {view} AS SELECT id, label FROM {table} WHERE active = 1"
+        ))
+        .await
+        .unwrap();
+    client
+        .command(&format!(
+            "INSERT INTO {table} (id, label, active, cost) VALUES (1, N'Example', 1, 2)"
+        ))
+        .await
+        .unwrap();
+    let object = ObjectRef {
+        catalog: database.clone(),
+        schema: Some("dbo".into()),
+        name,
+        kind: ObjectKind::Table,
+        identity: None,
+    };
+    let detail = client.describe(&object).await.unwrap();
+    assert_eq!(detail.identity_columns, ["id"]);
+    assert_eq!(detail.columns.len(), 6);
+    assert_eq!(detail.columns[0].primary_key_position, Some(1));
+    assert!(detail.columns[0].writable);
+    assert!(detail.columns[1].generated && !detail.columns[1].writable);
+    assert_eq!(detail.columns[2].primary_key_position, None);
+    let ddl = detail.ddl.unwrap().to_ascii_uppercase();
+    for clause in [
+        "IDENTITY(10,5)",
+        "DECIMAL(28,9)",
+        "NVARCHAR(40)",
+        "PRIMARY KEY ([ID])",
+        "UNIQUE",
+        "CHECK",
+        "[COMPUTED] AS",
+        "PERSISTED",
+    ] {
+        assert!(ddl.contains(clause), "Missing {clause} in {ddl}");
+    }
+    let view = ObjectRef {
+        name: view_name,
+        kind: ObjectKind::View,
+        ..object.clone()
+    };
+    let view_ddl = client.describe(&view).await.unwrap().ddl.unwrap();
+    assert!(view_ddl.contains("WHERE active = 1"), "{view_ddl}");
+
+    let original = BTreeMap::from([
+        ("id".into(), Value::Integer(1)),
+        ("serial_no".into(), Value::Integer(10)),
+        ("label".into(), Value::Text("Example".into())),
+        ("active".into(), Value::Boolean(true)),
+        ("cost".into(), Value::Decimal("2".into())),
+        ("computed".into(), Value::Decimal("4".into())),
+    ]);
+    let store = SessionStore::default();
+    let session = store
+        .open(&profile, Uuid::new_v4(), Some(&password))
+        .await
+        .unwrap();
+    let update = || {
+        vec![RowChange::Update {
+            original: original.clone(),
+            values: BTreeMap::from([("cost".into(), Some("2".into()))]),
+        }]
+    };
+    assert_eq!(
+        store
+            .apply_edits(session, object.clone(), update())
+            .await
+            .unwrap(),
+        1
+    );
+    client
+        .command(&format!("UPDATE {table} SET label=N'example' WHERE id=1"))
+        .await
+        .unwrap();
+    let conflict = store.apply_edits(session, object, update()).await;
+    assert!(
+        matches!(conflict, Err(SessionError::Remote(RemoteError::Conflict))),
+        "{conflict:?}"
+    );
+    store.close(session).await.unwrap();
+    client
+        .command(&format!("DROP VIEW [dbo].[v_{suffix}]; DROP TABLE {table}"))
+        .await
+        .unwrap();
 }

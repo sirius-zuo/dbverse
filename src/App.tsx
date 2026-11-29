@@ -27,7 +27,7 @@ export function App() {
   } | null>(null);
   const [selections, setSelections] = useState<Record<string, WorkspaceSelection>>({});
   const [pendingClose, setPendingClose] = useState<{
-    tabId: string; sessionId: string; state: TransactionState;
+    tabId: string; sessionId: string; state: TransactionState; deleteProfileId?: string;
   } | null>(null);
   const [closing, setClosing] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
@@ -97,27 +97,28 @@ export function App() {
     });
   }
 
-  async function closeTab(id: string) {
+  async function closeTab(id: string, deleteProfileId?: string) {
+    if (closing || pendingClose) return;
     const tab = tabs.find((tab) => tab.id === id);
     const isSqlTab = tab?.type === "workspace" && usesSqlSession(tab.profile.kind);
-    if (!isSqlTab) {
-      removeTab(id);
-      return;
-    }
     setCloseError(null);
+    setClosing(true);
     try {
-      const transaction = await tabTransaction(id);
+      const transaction = isSqlTab ? await tabTransaction(id) : null;
       if (transaction) {
         const [sessionId, state] = transaction;
         if (state.phase !== "idle") {
-          setPendingClose({ tabId: id, sessionId, state });
+          setPendingClose({ tabId: id, sessionId, state, deleteProfileId });
           return;
         }
         await closeSqlSession(sessionId);
       }
       removeTab(id);
+      if (deleteProfileId) await deleteSavedProfile(deleteProfileId);
     } catch (error) {
-      setCloseError(extractApiError(error, "Could not close the tab."));
+      setCloseError(extractApiError(error, deleteProfileId ? "Could not delete the connection." : "Could not close the tab."));
+    } finally {
+      setClosing(false);
     }
   }
 
@@ -130,8 +131,10 @@ export function App() {
       await closeSqlSession(pendingClose.sessionId);
       removeTab(pendingClose.tabId);
       setPendingClose(null);
+      if (pendingClose.deleteProfileId) await deleteSavedProfile(pendingClose.deleteProfileId);
     } catch (error) {
-      setCloseError(extractApiError(error, "Could not resolve the transaction."));
+      setCloseError(extractApiError(error, pendingClose.deleteProfileId
+        ? "Could not delete the connection." : "Could not resolve the transaction."));
       const updated = await tabTransaction(pendingClose.tabId).catch(() => null);
       if (updated) setPendingClose({ ...pendingClose, state: updated[1] });
     } finally {
@@ -184,20 +187,29 @@ export function App() {
   }
 
   async function handleDelete(profile: ConnectionProfile) {
-    const toClose = tabs
-      .filter(
-        (t) =>
-          (t.type === "workspace" || t.type === "edit-connection") &&
-          t.profile.id === profile.id
-      )
-      .map((t) => t.id);
-    const remaining = tabs.filter((t) => !toClose.includes(t.id));
-    setTabs(remaining);
-    if (toClose.includes(activeTabId ?? "")) {
-      setActiveTabId(remaining[0]?.id ?? null);
+    if (closing || pendingClose) return;
+    const workspace = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === profile.id);
+    if (workspace) {
+      await closeTab(workspace.id, profile.id);
+      return;
     }
-    const updated = await deleteConnection(profile.id).catch(() => savedProfiles);
+    setCloseError(null);
+    setClosing(true);
+    try {
+      await deleteSavedProfile(profile.id);
+    } catch (error) {
+      setCloseError(extractApiError(error, "Could not delete the connection."));
+    } finally {
+      setClosing(false);
+    }
+  }
+
+  async function deleteSavedProfile(id: string) {
+    const updated = await deleteConnection(id);
     setSavedProfiles(updated);
+    for (const tab of tabs) {
+      if (tab.type === "edit-connection" && tab.profile.id === id) removeTab(tab.id);
+    }
   }
 
   function handleConnectNew(tabId: string, profile: ConnectionProfile, password?: string, sshPassword?: string) {
@@ -353,16 +365,22 @@ export function App() {
       )}
       {pendingClose && (
         <div className="modal-overlay">
-          <div className="modal" role="dialog" aria-modal="true" aria-label="Close SQL tab">
-            <h3>{pendingClose.state.phase === "unknown" ? "Transaction outcome unknown" : "Close SQL tab"}</h3>
+          <div className="modal" role="dialog" aria-modal="true"
+            aria-label={pendingClose.deleteProfileId ? "Delete connection" : "Close SQL tab"}>
+            <h3>{pendingClose.state.phase === "unknown" ? "Transaction outcome unknown"
+              : pendingClose.deleteProfileId ? "Delete connection" : "Close SQL tab"}</h3>
             {pendingClose.state.phase === "unknown"
               ? <p>The server did not confirm the transaction outcome.</p>
-              : <p>Resolve the open transaction before closing this tab.</p>}
+              : <p>{pendingClose.deleteProfileId
+                ? "Resolve the open transaction before deleting this connection."
+                : "Resolve the open transaction before closing this tab."}</p>}
             {closeError && <p role="alert">{closeError}</p>}
             <div className="modal-actions">
               {pendingClose.state.phase === "pending" && <button disabled={closing} onClick={() => void resolveClose("commit")}>Commit</button>}
               {["pending", "failed"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose("rollback")}>Roll Back</button>}
-              {["idle", "unknown"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose()}>Close tab</button>}
+              {["idle", "unknown"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose()}>
+                {pendingClose.deleteProfileId ? "Delete connection" : "Close tab"}
+              </button>}
               <button disabled={closing} onClick={() => { setPendingClose(null); setCloseError(null); }}>Stay</button>
             </div>
           </div>

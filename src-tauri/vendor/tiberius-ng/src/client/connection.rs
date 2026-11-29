@@ -342,7 +342,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// The Attention message carries no payload, so it is written to the wire
     /// as a single end-of-message packet. Draining the acknowledgement leaves
     /// the connection clean and ready to be reused for further queries.
-    pub(crate) async fn cancel_request(&mut self) -> crate::Result<TokenDone> {
+    pub(crate) async fn cancel_request(&mut self) -> crate::Result<(TokenDone, bool)> {
+        self.ensure_not_poisoned()?;
         let id = self.context.next_packet_id();
         let header = PacketHeader::attention(id);
 
@@ -350,9 +351,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.write_to_wire(header, BytesMut::new()).await?;
         self.flush_sink().await?;
 
+        let mut original_request_completed = false;
         loop {
-            if let Some(done) = TokenStream::new(self).flush_done_attention().await? {
-                return Ok(done);
+            let (acknowledgement, completed) =
+                TokenStream::new(self).flush_done_attention().await?;
+            original_request_completed |= completed;
+            if let Some(done) = acknowledgement {
+                return Ok((done, original_request_completed));
             }
             // The original query's response and the attention acknowledgement
             // can be separate TDS messages. Advance past end-of-message and

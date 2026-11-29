@@ -480,6 +480,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     /// batch or RPC and returning a `DONE` token with the `DONE_ATTN` status
     /// bit set. This method waits for that acknowledgement before returning,
     /// discarding any remaining rows or tokens from the cancelled request.
+    /// It returns `true` if the original request had already completed
+    /// successfully before that acknowledgement; its result may be unavailable.
     ///
     /// # Query cancellation and futures
     ///
@@ -496,9 +498,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     /// [`query`]: #method.query
     /// [`execute`]: #method.execute
     /// [`simple_query`]: #method.simple_query
-    pub async fn cancel_query(&mut self) -> crate::Result<()> {
-        self.connection.cancel_request().await?;
-        Ok(())
+    pub async fn cancel_query(&mut self) -> crate::Result<bool> {
+        let (_acknowledgement, original_request_completed) =
+            self.connection.cancel_request().await?;
+        Ok(original_request_completed)
     }
 
     /// Closes this database connection explicitly.

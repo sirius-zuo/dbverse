@@ -386,7 +386,12 @@ impl Client {
                 .map_err(fail)?;
             rows.first().and_then(|r| r.get::<String, _>(1))
         } else {
-            None
+            let rows: Vec<Row> = self
+                .conn
+                .exec(format!("SHOW CREATE VIEW {}", target(object)?), ())
+                .await
+                .map_err(fail)?;
+            rows.first().and_then(|r| r.get::<String, _>(1))
         };
         let idx:Vec<Row>=self.conn.exec("SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.statistics WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME<>'PRIMARY' GROUP BY INDEX_NAME ORDER BY INDEX_NAME",(schema,&object.name)).await.map_err(fail)?;
         let indexes = idx
@@ -594,7 +599,7 @@ impl Client {
                             "An edited column is no longer writable.".into(),
                         ));
                     }
-                    let (snapshot_where, snapshot_params) = snapshot_predicate(&original)?;
+                    let (snapshot_where, snapshot_params) = snapshot_predicate(&original, &detail)?;
                     let exists: Option<u8> = self
                         .conn
                         .exec_first(
@@ -652,7 +657,7 @@ impl Client {
                             params.push(mysql_value(v));
                         }
                     }
-                    let (snapshot_where, snapshot_params) = snapshot_predicate(&original)?;
+                    let (snapshot_where, snapshot_params) = snapshot_predicate(&original, &detail)?;
                     let exists: Option<u8> = self
                         .conn
                         .exec_first(
@@ -733,6 +738,7 @@ fn mysql_value(value: &Value) -> MyValue {
 
 fn snapshot_predicate(
     snapshot: &std::collections::BTreeMap<String, Value>,
+    detail: &ObjectDetail,
 ) -> Result<(String, Vec<MyValue>), RemoteError> {
     if snapshot.is_empty() {
         return Err(RemoteError::Conflict);
@@ -748,7 +754,22 @@ fn snapshot_predicate(
         if matches!(value, Value::Null) {
             clauses.push(format!("{} IS NULL", qi(name)));
         } else {
-            clauses.push(format!("{} <=> ?", qi(name)));
+            let database_type = detail
+                .columns
+                .iter()
+                .find(|column| column.name == *name)
+                .map(|column| column.database_type.to_ascii_lowercase())
+                .ok_or(RemoteError::Conflict)?;
+            let collation_sensitive_text = [
+                "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set",
+            ]
+            .iter()
+            .any(|prefix| database_type.starts_with(prefix));
+            if collation_sensitive_text {
+                clauses.push(format!("CAST({} AS BINARY) <=> CAST(? AS BINARY)", qi(name)));
+            } else {
+                clauses.push(format!("{} <=> ?", qi(name)));
+            }
             params.push(mysql_value(value));
         }
     }
@@ -810,6 +831,70 @@ mod tests {
         };
         open(&profile, password.as_deref()).await.unwrap()
     }
+    async fn assert_view_definition_and_case_conflict(client: &mut Client) {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let table_name = format!("dbverse_case_{suffix}");
+        let view_name = format!("dbverse_view_{suffix}");
+        let schema = client
+            .conn
+            .opts()
+            .db_name()
+            .expect("fixture database")
+            .to_owned();
+        let table = format!("{}.{}", qi(&schema), qi(&table_name));
+        let view = ObjectRef {
+            catalog: schema.clone(),
+            schema: Some(schema),
+            name: view_name.clone(),
+            kind: ObjectKind::View,
+            identity: None,
+        };
+        client
+            .conn
+            .query_drop(format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(40) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=InnoDB"
+            ))
+            .await
+            .unwrap();
+        let view_sql = format!("CREATE VIEW {} AS SELECT id,label FROM {table}", qi(&view_name));
+        client.conn.query_drop(view_sql).await.unwrap();
+        let view_detail = client.describe(&view).await.unwrap();
+        assert!(view_detail
+            .ddl
+            .as_deref()
+            .is_some_and(|ddl| ddl.to_ascii_uppercase().contains("SELECT")));
+
+        client
+            .conn
+            .exec_drop(format!("INSERT INTO {table} VALUES (1, 'Before')"), ())
+            .await
+            .unwrap();
+        let object = ObjectRef {
+            catalog: view.schema.clone().unwrap(),
+            schema: view.schema.clone(),
+            name: table_name,
+            kind: ObjectKind::Table,
+            identity: None,
+        };
+        let mut original = std::collections::BTreeMap::new();
+        original.insert("id".to_owned(), Value::integer(1));
+        original.insert("label".to_owned(), Value::Text("Before".to_owned()));
+        client
+            .conn
+            .exec_drop(format!("UPDATE {table} SET label='before' WHERE id=1"), ())
+            .await
+            .unwrap();
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("label".to_owned(), Some("After".to_owned()));
+        assert!(matches!(
+            client
+                .edit_rows(&object, vec![RowChange::Update { original, values }])
+                .await,
+            Err(RemoteError::Conflict)
+        ));
+        client.conn.query_drop(format!("DROP VIEW {}", qi(&view_name))).await.unwrap();
+        client.conn.query_drop(format!("DROP TABLE {table}")).await.unwrap();
+    }
     #[tokio::test]
     #[ignore = "requires DBVERSE_TEST_MYSQL_URL, DBVERSE_TEST_PG_CA and disposable MySQL fixture"]
     async fn relational_contract_mysql() {
@@ -845,6 +930,7 @@ mod tests {
             page.result.rows[0][0],
             Value::Decimal("12345678901234567890.1234567890".into())
         );
+        assert_view_definition_and_case_conflict(&mut client).await;
     }
     #[tokio::test]
     #[ignore = "requires DBVERSE_TEST_MARIADB_URL, DBVERSE_TEST_PG_CA and disposable MariaDB fixture"]
@@ -881,5 +967,6 @@ mod tests {
             page.result.rows[0][0],
             Value::Decimal("12345678901234567890.1234567890".into())
         );
+        assert_view_definition_and_case_conflict(&mut client).await;
     }
 }

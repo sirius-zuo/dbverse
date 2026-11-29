@@ -42,7 +42,7 @@ fn sql_value(value: &Value) -> Result<Option<String>, RemoteError> {
         Value::Text(v) | Value::Decimal(v) | Value::IntegerText(v) | Value::DateTime(v) => {
             Some(v.clone())
         }
-        Value::Boolean(v) => Some(v.to_string()),
+        Value::Boolean(v) => Some(if *v { "1" } else { "0" }.into()),
         Value::Integer(v) => Some(v.to_string()),
         Value::Float(v) => Some(v.to_string()),
         Value::Json(v) => Some(v.to_string()),
@@ -58,6 +58,20 @@ fn placeholders(count: usize) -> String {
         .map(|i| format!("@P{i}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+fn snapshot_predicate(column: &ColumnDetail, index: usize) -> String {
+    let ty = column.database_type.to_ascii_lowercase();
+    let name = q(&column.name);
+    if ["char", "varchar", "nchar", "nvarchar", "text", "ntext"]
+        .iter()
+        .any(|kind| ty.starts_with(kind))
+    {
+        format!(
+            "CONVERT(varbinary(max),CONVERT(nvarchar(max),{name}))=CONVERT(varbinary(max),@P{index})"
+        )
+    } else {
+        format!("{name}=@P{index}")
+    }
 }
 fn db_error(error: tiberius::error::Error) -> RemoteError {
     match error {
@@ -135,7 +149,8 @@ impl Client {
         )
         .await;
         let reason = match result {
-            Ok(Ok(())) => return RemoteError::Cancelled,
+            Ok(Ok(false)) => return RemoteError::Cancelled,
+            Ok(Ok(true)) => return RemoteError::CompletedBeforeStop,
             Ok(Err(error)) => error.to_string(),
             Err(_) => "The acknowledgement timed out.".into(),
         };
@@ -273,7 +288,27 @@ impl Client {
             .schema
             .as_deref()
             .ok_or_else(|| fail("The selected object is inaccessible."))?;
-        let sql = "SELECT c.name, TYPE_NAME(c.user_type_id), c.is_nullable, dc.definition, c.is_identity, c.is_computed, ic.key_ordinal, c.column_id FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id JOIN sys.columns c ON c.object_id=o.object_id LEFT JOIN sys.default_constraints dc ON dc.parent_object_id=o.object_id AND dc.parent_column_id=c.column_id LEFT JOIN sys.index_columns ic ON ic.object_id=o.object_id AND ic.column_id=c.column_id AND ic.key_ordinal>0 LEFT JOIN sys.indexes i ON i.object_id=ic.object_id AND i.index_id=ic.index_id AND i.is_primary_key=1 WHERE s.name=@P1 AND o.name=@P2 AND o.type IN ('U','V') ORDER BY c.column_id";
+        let sql = "SELECT c.name,
+            CASE WHEN t.name IN ('decimal','numeric') THEN t.name+'('+CONVERT(varchar(3),c.precision)+','+CONVERT(varchar(3),c.scale)+')'
+                 WHEN t.name IN ('nvarchar','nchar') THEN t.name+'('+CASE WHEN c.max_length=-1 THEN 'max' ELSE CONVERT(varchar(10),c.max_length/2) END+')'
+                 WHEN t.name IN ('varchar','char','varbinary','binary') THEN t.name+'('+CASE WHEN c.max_length=-1 THEN 'max' ELSE CONVERT(varchar(10),c.max_length) END+')'
+                 ELSE t.name END,
+            c.is_nullable, dc.definition, c.is_identity, c.is_computed, pk.key_ordinal,
+            CONVERT(varchar(50),ic.seed_value), CONVERT(varchar(50),ic.increment_value),
+            cc.definition, cc.is_persisted
+            FROM sys.objects o
+            JOIN sys.schemas s ON s.schema_id=o.schema_id
+            JOIN sys.columns c ON c.object_id=o.object_id
+            JOIN sys.types t ON t.user_type_id=c.user_type_id
+            LEFT JOIN sys.default_constraints dc ON dc.parent_object_id=o.object_id AND dc.parent_column_id=c.column_id
+            LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
+            LEFT JOIN sys.computed_columns cc ON cc.object_id=c.object_id AND cc.column_id=c.column_id
+            OUTER APPLY (
+                SELECT k.key_ordinal FROM sys.index_columns k
+                JOIN sys.indexes i ON i.object_id=k.object_id AND i.index_id=k.index_id AND i.is_primary_key=1
+                WHERE k.object_id=c.object_id AND k.column_id=c.column_id AND k.key_ordinal>0
+            ) pk
+            WHERE s.name=@P1 AND o.name=@P2 AND o.type IN ('U','V') ORDER BY c.column_id";
         let rows = self
             .client
             .query(sql, &[&schema, &object.name])
@@ -296,18 +331,30 @@ impl Client {
             let identity = row.get::<bool, _>(4).unwrap_or(false);
             let generated = row.get::<bool, _>(5).unwrap_or(false);
             let pk = row.get::<u8, _>(6).filter(|v| *v > 0).map(i64::from);
-            if identity {
-                identities.push(name.clone());
-            }
-            defs.push(format!(
-                "{} {}{}{}",
-                q(&name),
-                ty,
-                if nullable { " NULL" } else { " NOT NULL" },
-                default
+            let definition = if let Some(expression) = row.get::<&str, _>(9) {
+                let persisted = if row.get::<bool, _>(10) == Some(true) {
+                    " PERSISTED"
+                } else {
+                    ""
+                };
+                format!("{} AS {expression}{persisted}", q(&name))
+            } else {
+                let identity = if identity {
+                    format!(
+                        " IDENTITY({},{})",
+                        row.get::<&str, _>(7).unwrap_or("1"),
+                        row.get::<&str, _>(8).unwrap_or("1")
+                    )
+                } else {
+                    String::new()
+                };
+                let nullable = if nullable { " NULL" } else { " NOT NULL" };
+                let default = default
                     .as_ref()
-                    .map_or(String::new(), |d| format!(" DEFAULT {d}"))
-            ));
+                    .map_or(String::new(), |d| format!(" DEFAULT {d}"));
+                format!("{} {ty}{identity}{nullable}{default}", q(&name))
+            };
+            defs.push(definition);
             columns.push(ColumnDetail {
                 name,
                 database_type: ty.clone(),
@@ -319,13 +366,83 @@ impl Client {
                 binding_type: ty,
             });
         }
+        let key_sql = "SELECT i.index_id, i.is_primary_key, c.name FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.object_id=OBJECT_ID(QUOTENAME(@P1)+'.'+QUOTENAME(@P2)) AND i.is_unique=1 AND i.is_disabled=0 AND i.has_filter=0 AND ic.key_ordinal>0 AND NOT EXISTS (SELECT 1 FROM sys.index_columns ix JOIN sys.columns cx ON cx.object_id=ix.object_id AND cx.column_id=ix.column_id WHERE ix.object_id=i.object_id AND ix.index_id=i.index_id AND ix.key_ordinal>0 AND cx.is_nullable=1) ORDER BY i.is_primary_key DESC, i.index_id, ic.key_ordinal";
+        let key_rows = self
+            .client
+            .query(key_sql, &[&schema, &object.name])
+            .await
+            .map_err(db_error)?
+            .into_first_result()
+            .await
+            .map_err(db_error)?;
+        let mut chosen_index = None;
+        for row in key_rows {
+            let (Some(index), Some(name)) = (row.get::<i32, _>(0), row.get::<&str, _>(2)) else {
+                continue;
+            };
+            if chosen_index.is_none() {
+                chosen_index = Some(index);
+            }
+            if chosen_index == Some(index) {
+                identities.push(name.to_owned());
+            }
+        }
         let is_table = object.kind == ObjectKind::Table;
-        let ddl = format!(
-            "CREATE {} {} (\n  {}\n);",
-            if is_table { "TABLE" } else { "VIEW" },
-            qualified(object)?,
-            defs.join(",\n  ")
-        );
+        if is_table {
+            let constraint_sql = "SELECT kc.name, kc.type, c.name
+                FROM sys.key_constraints kc
+                JOIN sys.index_columns ic ON ic.object_id=kc.parent_object_id AND ic.index_id=kc.unique_index_id
+                JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
+                WHERE kc.parent_object_id=OBJECT_ID(QUOTENAME(@P1)+'.'+QUOTENAME(@P2)) AND ic.key_ordinal>0
+                ORDER BY kc.name, ic.key_ordinal";
+            let rows = self
+                .client
+                .query(constraint_sql, &[&schema, &object.name])
+                .await
+                .map_err(db_error)?
+                .into_first_result()
+                .await
+                .map_err(db_error)?;
+            let mut constraints = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for row in &rows {
+                if let (Some(name), Some(kind), Some(column)) = (
+                    row.get::<&str, _>(0),
+                    row.get::<&str, _>(1),
+                    row.get::<&str, _>(2),
+                ) {
+                    constraints.entry((name, kind)).or_default().push(q(column));
+                }
+            }
+            for ((name, kind), columns) in constraints {
+                let kind = if kind == "PK" {
+                    "PRIMARY KEY"
+                } else {
+                    "UNIQUE"
+                };
+                defs.push(format!(
+                    "CONSTRAINT {} {kind} ({})",
+                    q(name),
+                    columns.join(", ")
+                ));
+            }
+            let check_sql = "SELECT name, definition FROM sys.check_constraints
+                WHERE parent_object_id=OBJECT_ID(QUOTENAME(@P1)+'.'+QUOTENAME(@P2)) ORDER BY name";
+            let rows = self
+                .client
+                .query(check_sql, &[&schema, &object.name])
+                .await
+                .map_err(db_error)?
+                .into_first_result()
+                .await
+                .map_err(db_error)?;
+            for row in rows {
+                if let (Some(name), Some(expression)) =
+                    (row.get::<&str, _>(0), row.get::<&str, _>(1))
+                {
+                    defs.push(format!("CONSTRAINT {} CHECK {expression}", q(name)));
+                }
+            }
+        }
         let fk_sql="SELECT fk.name, src.name, ts.name, tt.name, target.name, fkc.constraint_column_id FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id JOIN sys.columns src ON src.object_id=fkc.parent_object_id AND src.column_id=fkc.parent_column_id JOIN sys.tables tt ON tt.object_id=fkc.referenced_object_id JOIN sys.schemas ts ON ts.schema_id=tt.schema_id JOIN sys.columns target ON target.object_id=fkc.referenced_object_id AND target.column_id=fkc.referenced_column_id WHERE fk.parent_object_id=OBJECT_ID(QUOTENAME(@P1)+'.'+QUOTENAME(@P2)) ORDER BY fk.name,fkc.constraint_column_id";
         let fk_rows = self
             .client
@@ -371,8 +488,40 @@ impl Client {
             fk.columns.push(source.into());
             fk.target_columns.push(target_column.into());
         }
+        let ddl = if is_table {
+            for key in &foreign_keys {
+                let columns = key.columns.iter().map(|name| q(name)).collect::<Vec<_>>();
+                let target_columns = key
+                    .target_columns
+                    .iter()
+                    .map(|name| q(name))
+                    .collect::<Vec<_>>();
+                defs.push(format!(
+                    "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                    q(&key.name),
+                    columns.join(", "),
+                    qualified(&key.target)?,
+                    target_columns.join(", ")
+                ));
+            }
+            Some(format!(
+                "CREATE TABLE {} (\n  {}\n);",
+                qualified(object)?,
+                defs.join(",\n  ")
+            ))
+        } else {
+            let module_sql = "SELECT m.definition FROM sys.sql_modules m JOIN sys.objects o ON o.object_id=m.object_id JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE s.name=@P1 AND o.name=@P2";
+            self.client
+                .query(module_sql, &[&schema, &object.name])
+                .await
+                .map_err(db_error)?
+                .into_row()
+                .await
+                .map_err(db_error)?
+                .and_then(|row| row.get::<&str, _>(0).map(str::to_owned))
+        };
         Ok(ObjectDetail {
-            ddl: Some(ddl),
+            ddl,
             columns,
             indexes: Vec::<ObjectDefinition>::new(),
             triggers: vec![],
@@ -494,21 +643,30 @@ impl Client {
                         .iter()
                         .map(|n| values.get(*n).cloned().unwrap_or(None))
                         .collect();
+                    if detail.identity_columns.is_empty()
+                        || original.len() != detail.columns.len()
+                        || detail
+                            .columns
+                            .iter()
+                            .any(|c| !original.contains_key(&c.name))
+                    {
+                        return Err(RemoteError::Conflict);
+                    }
                     for (name, value) in original {
-                        if !detail.columns.iter().any(|c| c.name == name) {
+                        let Some(column) = detail.columns.iter().find(|c| c.name == name) else {
                             continue;
-                        }
+                        };
                         let v = sql_value(&value)?;
                         if let Some(v) = v {
                             idx += 1;
-                            predicates.push(format!("CONVERT(nvarchar(max),{})=@P{idx}", q(&name)));
+                            predicates.push(snapshot_predicate(column, idx));
                             bindings.push(Some(v));
                         } else {
                             predicates.push(format!("{} IS NULL", q(&name)));
                         }
                     }
                     let sql = format!(
-                        "UPDATE {table} SET {} WHERE {}",
+                        "UPDATE {table} WITH (UPDLOCK, HOLDLOCK) SET {} WHERE {}",
                         sets.join(","),
                         predicates.join(" AND ")
                     );
@@ -517,22 +675,31 @@ impl Client {
                         query.bind(binding.as_deref());
                     }
                     let res = query.execute(&mut self.client).await.map_err(db_error)?;
-                    if res.rows_affected().first().copied().unwrap_or(0) == 0 {
+                    if res.rows_affected().first().copied().unwrap_or(0) != 1 {
                         return Err(RemoteError::Conflict);
                     }
                     affected += 1;
                 }
                 RowChange::Delete { original } => {
+                    if detail.identity_columns.is_empty()
+                        || original.len() != detail.columns.len()
+                        || detail
+                            .columns
+                            .iter()
+                            .any(|c| !original.contains_key(&c.name))
+                    {
+                        return Err(RemoteError::Conflict);
+                    }
                     let mut predicates = Vec::new();
                     let mut bindings = Vec::new();
                     for (name, value) in original {
-                        if !detail.columns.iter().any(|c| c.name == name) {
+                        let Some(column) = detail.columns.iter().find(|c| c.name == name) else {
                             continue;
-                        }
+                        };
                         let v = sql_value(&value)?;
                         if let Some(v) = v {
                             let i = bindings.len() + 1;
-                            predicates.push(format!("CONVERT(nvarchar(max),{})=@P{i}", q(&name)));
+                            predicates.push(snapshot_predicate(column, i));
                             bindings.push(Some(v));
                         } else {
                             predicates.push(format!("{} IS NULL", q(&name)));
@@ -541,13 +708,16 @@ impl Client {
                     if predicates.is_empty() {
                         return Err(fail("The row snapshot is empty."));
                     }
-                    let sql = format!("DELETE FROM {table} WHERE {}", predicates.join(" AND "));
+                    let sql = format!(
+                        "DELETE FROM {table} WITH (UPDLOCK, HOLDLOCK) WHERE {}",
+                        predicates.join(" AND ")
+                    );
                     let mut query = tiberius::Query::new(sql);
                     for binding in &bindings {
                         query.bind(binding.as_deref());
                     }
                     let result = query.execute(&mut self.client).await.map_err(db_error)?;
-                    if result.rows_affected().first().copied().unwrap_or(0) == 0 {
+                    if result.rows_affected().first().copied().unwrap_or(0) != 1 {
                         return Err(RemoteError::Conflict);
                     }
                     affected += 1;
@@ -691,4 +861,78 @@ fn decode_row(row: &tiberius::Row) -> Result<Vec<Value>, RemoteError> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bit_values_bind_as_sql_server_bit_literals() {
+        assert_eq!(sql_value(&Value::Boolean(true)).unwrap(), Some("1".into()));
+        assert_eq!(sql_value(&Value::Boolean(false)).unwrap(), Some("0".into()));
+    }
+
+    #[test]
+    fn text_snapshot_predicates_compare_binary_values() {
+        let column = ColumnDetail {
+            name: "label".into(),
+            database_type: "nvarchar(80)".into(),
+            nullable: false,
+            default_expression: None,
+            primary_key_position: None,
+            writable: true,
+            generated: false,
+            binding_type: "nvarchar(80)".into(),
+        };
+        assert_eq!(
+            snapshot_predicate(&column, 3),
+            "CONVERT(varbinary(max),CONVERT(nvarchar(max),[label]))=CONVERT(varbinary(max),@P3)"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable SQL Server TLS fixture"]
+    async fn late_stop_distinguishes_completed_request_and_preserves_connection() {
+        let (profile, password) =
+            crate::relational_workflow_tests::profile(crate::domain::DatabaseKind::Sqlserver);
+        let mut client = open(&profile, Some(&password)).await.unwrap();
+        client
+            .command("CREATE TABLE #late_stop (id int NOT NULL)")
+            .await
+            .unwrap();
+        {
+            let mut stream = client
+                .client
+                .simple_query("INSERT INTO #late_stop VALUES (1); SELECT id FROM #late_stop;")
+                .await
+                .unwrap();
+            assert!(matches!(
+                stream.try_next().await.unwrap(),
+                Some(tiberius::QueryItem::Metadata(_))
+            ));
+            let Some(tiberius::QueryItem::Row(row)) = stream.try_next().await.unwrap() else {
+                panic!("The server did not finish the pending batch.");
+            };
+            assert_eq!(row.get::<i32, _>(0), Some(1));
+        }
+        assert!(matches!(
+            client.cancel().await,
+            RemoteError::CompletedBeforeStop
+        ));
+        assert_eq!(
+            client.transaction_phase().await.unwrap(),
+            TransactionPhase::Idle
+        );
+        let operation = Operation::new();
+        client
+            .run("SELECT id FROM #late_stop", &operation)
+            .await
+            .unwrap();
+        let result_id = operation.status().result_id.unwrap();
+        assert_eq!(
+            operation.page(result_id, 0, 1).unwrap().result.rows,
+            [vec![Value::Integer(1)]]
+        );
+    }
 }

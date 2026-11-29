@@ -74,6 +74,7 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
         if (cancelled) return;
         setStatus(report);
         if (isTerminal(report.state)) {
+          if (!report.resultId) setPage(null);
           void sessionTransaction(run.session).then((state) => {
             if (!cancelled) setTransaction(state);
           }).catch(() => {});

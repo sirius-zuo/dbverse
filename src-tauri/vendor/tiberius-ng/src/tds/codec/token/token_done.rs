@@ -64,6 +64,15 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    /// A successful final completion can precede the server's response to an
+    /// Attention packet when the request finished just before cancellation.
+    pub(crate) fn is_successful_final(&self) -> bool {
+        !self.status.contains(DoneStatus::More)
+            && !self.status.contains(DoneStatus::Attention)
+            && !self.status.contains(DoneStatus::Error)
+            && !self.status.contains(DoneStatus::SrvError)
+    }
+
     pub(crate) fn rows(&self) -> u64 {
         // The row count is only meaningful when the DONE_COUNT status bit is
         // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.
@@ -216,6 +225,23 @@ mod tests {
             .await
             .unwrap();
         assert!(!done.is_attention());
+    }
+
+    #[test]
+    fn recognizes_successful_final_done_before_attention_acknowledgement() {
+        let completed = TokenDone {
+            status: BitFlags::from(DoneStatus::Count),
+            cur_cmd: 0,
+            done_rows: 1,
+        };
+        let acknowledgement = TokenDone {
+            status: BitFlags::from(DoneStatus::Attention),
+            cur_cmd: 0,
+            done_rows: 0,
+        };
+        assert!(completed.is_successful_final());
+        assert!(!acknowledgement.is_successful_final());
+        assert!(acknowledgement.is_attention());
     }
 
     #[test]

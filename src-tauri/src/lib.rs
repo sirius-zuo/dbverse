@@ -901,11 +901,13 @@ async fn neo4j_execute_query(
     password: Option<String>,
     cypher: String,
 ) -> Result<Neo4jQueryResult, AppRuntimeError> {
-    let mut result = connectors::neo4j_connector::execute_neo4j_query(&profile, password.as_deref(), &cypher).await?;
     if let Some(owner) = owner {
-        result.table = capture_result(captures.inner(), owner, result.table).await?;
+        let capture = captures.reserve(owner);
+        return connectors::neo4j_connector::execute_neo4j_query_captured(
+            &profile, password.as_deref(), &cypher, capture,
+        ).await;
     }
-    Ok(result)
+    connectors::neo4j_connector::execute_neo4j_query(&profile, password.as_deref(), &cypher).await
 }
 
 #[tauri::command]

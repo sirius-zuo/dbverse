@@ -14,6 +14,8 @@ pub(crate) enum RemoteError {
     Failed(String),
     #[error("The database cancelled the query.")]
     Cancelled,
+    #[error("SQL Server completed the request before Stop; the result is unavailable.")]
+    CompletedBeforeStop,
     #[error("The database operation outcome is uncertain: {0}")]
     Unknown(String),
     #[error("The row changed or no longer exists. Refresh it before applying edits.")]

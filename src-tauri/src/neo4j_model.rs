@@ -150,43 +150,72 @@ pub fn collect_graph_elements(value: &BoltLike, graph: &mut Neo4jGraphData) {
 /// column names and `BoltLike` rows. Used by both `execute_neo4j_query` and
 /// the label/relationship-type list helpers in the connector.
 pub fn build_query_result(column_names: Vec<String>, rows: Vec<Vec<BoltLike>>) -> Neo4jQueryResult {
-    let mut graph = Neo4jGraphData::default();
-    let mut value_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let mut value_row = Vec::with_capacity(row.len());
-        for cell in row {
-            collect_graph_elements(cell, &mut graph);
-            value_row.push(bolt_like_to_value(cell));
-        }
-        value_rows.push(value_row);
+    let mut builder = Neo4jResultBuilder::new(column_names);
+    let mut value_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        value_rows.push(builder.push_row(row));
     }
-    backfill_missing_relationship_endpoints(&mut graph);
-    let row_count = value_rows.len();
-    let columns = column_names
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| {
-            let value_type = value_rows
-                .iter()
-                .filter_map(|row| row.get(index))
-                .find(|value| !matches!(value, Value::Null))
-                .map(value_type_of)
-                .unwrap_or(ValueType::Null);
-            ResultColumn { name, value_type, database_type: None }
-        })
-        .collect();
-    Neo4jQueryResult {
-        table: ResultSet {
-            columns,
-            rows: value_rows,
-            metadata: ResultMetadata {
-                row_count,
-                elapsed_ms: None,
-                operation_id: None,
-                notice: None,
+    let mut result = builder.finish();
+    result.table.rows = value_rows;
+    result
+}
+
+/// Incrementally accumulates graph elements and column types while rows are
+/// converted. Row storage is intentionally left to the capture spool.
+pub(crate) struct Neo4jResultBuilder {
+    columns: Vec<ResultColumn>,
+    graph: Neo4jGraphData,
+    row_count: usize,
+}
+
+impl Neo4jResultBuilder {
+    pub(crate) fn new(column_names: Vec<String>) -> Self {
+        Self {
+            columns: column_names.into_iter().map(|name| ResultColumn {
+                name,
+                value_type: ValueType::Null,
+                database_type: None,
+            }).collect(),
+            graph: Neo4jGraphData::default(),
+            row_count: 0,
+        }
+    }
+
+    pub(crate) fn push_row(&mut self, row: Vec<BoltLike>) -> Vec<Value> {
+        let mut values = Vec::with_capacity(row.len());
+        for (index, cell) in row.iter().enumerate() {
+            collect_graph_elements(cell, &mut self.graph);
+            let value = bolt_like_to_value(cell);
+            if let Some(column) = self.columns.get_mut(index) {
+                if column.value_type == ValueType::Null && !matches!(value, Value::Null) {
+                    column.value_type = value_type_of(&value);
+                }
+            }
+            values.push(value);
+        }
+        self.row_count += 1;
+        values
+    }
+
+    pub(crate) fn columns(&self) -> Vec<ResultColumn> {
+        self.columns.clone()
+    }
+
+    pub(crate) fn finish(mut self) -> Neo4jQueryResult {
+        backfill_missing_relationship_endpoints(&mut self.graph);
+        Neo4jQueryResult {
+            table: ResultSet {
+                columns: self.columns,
+                rows: Vec::new(),
+                metadata: ResultMetadata {
+                    row_count: self.row_count,
+                    elapsed_ms: None,
+                    operation_id: None,
+                    notice: None,
+                },
             },
-        },
-        graph,
+            graph: self.graph,
+        }
     }
 }
 

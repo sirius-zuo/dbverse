@@ -4,8 +4,8 @@ import { EditorView } from "@codemirror/view";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { listConnections } from "./api/profiles";
-import { finishTransaction, pollOperation, readPage, startSql, tabTransaction, type OperationStatus } from "./api/session";
+import { deleteConnection, listConnections } from "./api/profiles";
+import { closeSqlSession, finishTransaction, pollOperation, readPage, startSql, tabTransaction, type OperationStatus } from "./api/session";
 import type { ConnectionProfile } from "./api/types";
 
 vi.mock("./api/tauri", () => ({
@@ -15,7 +15,7 @@ vi.mock("./api/tauri", () => ({
 vi.mock("./api/profiles", () => ({
   listConnections: vi.fn().mockResolvedValue([]),
   saveConnection: (p: unknown) => Promise.resolve([p]),
-  deleteConnection: () => Promise.resolve([]),
+  deleteConnection: vi.fn().mockResolvedValue([]),
 }));
 vi.mock("./api/session", async (original) => ({
   ...await original<typeof import("./api/session")>(),
@@ -116,4 +116,42 @@ describe("App", () => {
       expect(screen.queryByRole("button", { name: "Close Pending changes" })).not.toBeInTheDocument();
     },
   );
+
+  it("resolves a pending SQL transaction before deleting its saved profile", async () => {
+    vi.mocked(deleteConnection).mockClear();
+    vi.mocked(finishTransaction).mockClear();
+    vi.mocked(closeSqlSession).mockClear();
+    const profile: ConnectionProfile = {
+      id: "saved-pending", kind: "sqlite", displayName: "Saved pending",
+      config: { kind: "sqlite", path: "/tmp/saved-pending.db" }, secretRefs: [], lastUsedAt: null,
+    };
+    vi.mocked(listConnections).mockResolvedValueOnce([profile]);
+    const transaction = ["saved-session", { mode: "manual", phase: "pending" }] as const;
+    vi.mocked(tabTransaction).mockResolvedValueOnce([...transaction]).mockResolvedValueOnce([...transaction]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByText("SQLite"));
+    const openMenu = () => user.click(screen.getByRole("button", { name: "Open..." }));
+    await openMenu();
+    await user.click(await screen.findByRole("button", { name: "Saved pending" }));
+    await openMenu();
+    await user.click(screen.getByTitle("Delete"));
+    await user.click(within(await screen.findByRole("dialog", { name: "Delete connection" }))
+      .getByRole("button", { name: "Stay" }));
+    expect(deleteConnection).not.toHaveBeenCalled();
+    expect(finishTransaction).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Close Saved pending" })).toBeInTheDocument();
+
+    await openMenu();
+    await user.click(screen.getByTitle("Delete"));
+    await user.click(within(await screen.findByRole("dialog", { name: "Delete connection" }))
+      .getByRole("button", { name: "Roll Back" }));
+    expect(finishTransaction).toHaveBeenCalledWith("saved-session", "rollback");
+    expect(closeSqlSession).toHaveBeenCalledWith("saved-session");
+    expect(deleteConnection).toHaveBeenCalledWith(profile.id);
+    expect(vi.mocked(closeSqlSession).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(deleteConnection).mock.invocationCallOrder[0],
+    );
+    expect(screen.queryByRole("button", { name: "Close Saved pending" })).not.toBeInTheDocument();
+  });
 });

@@ -2,13 +2,15 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, Neo4jScheme};
 use crate::errors::{AppError, AppRuntimeError};
 use crate::neo4j_model::{
-    BoltLike, Neo4jNeighborPage, Neo4jNode, Neo4jQueryResult, Neo4jRelationship, bolt_like_to_json,
-    build_query_result,
+    BoltLike, Neo4jNeighborPage, Neo4jNode, Neo4jQueryResult, Neo4jRelationship, Neo4jResultBuilder,
+    bolt_like_to_json, build_query_result,
 };
 use crate::result_model::Value;
+use crate::operation::{Operation, OperationState};
 use crate::transport::{RouteLease, forward_route, ssh_route, tls_client};
 use neo4rs::{BoltType, ConfigBuilder, Graph, query};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum RoutingIntent {
@@ -315,6 +317,15 @@ pub async fn execute_neo4j_query(
     execute_neo4j_query_with_intent(profile, password, cypher, RoutingIntent::Write).await
 }
 
+pub(crate) async fn execute_neo4j_query_captured(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    cypher: &str,
+    capture: Arc<Operation>,
+) -> Result<Neo4jQueryResult, AppRuntimeError> {
+    execute_neo4j_query_with_intent_and_capture(profile, password, cypher, RoutingIntent::Write, Some(capture)).await
+}
+
 async fn execute_neo4j_read_query(
     profile: &ConnectionProfile,
     password: Option<&str>,
@@ -329,24 +340,34 @@ async fn execute_neo4j_query_with_intent(
     cypher: &str,
     intent: RoutingIntent,
 ) -> Result<Neo4jQueryResult, AppRuntimeError> {
+    execute_neo4j_query_with_intent_and_capture(profile, password, cypher, intent, None).await
+}
+
+async fn execute_neo4j_query_with_intent_and_capture(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    cypher: &str,
+    intent: RoutingIntent,
+    capture: Option<Arc<Operation>>,
+) -> Result<Neo4jQueryResult, AppRuntimeError> {
     let (graph, _lease) = connect(profile, password, intent).await?;
     let mut stream = graph
         .execute(query(cypher))
         .await
         .map_err(make_query_error)?;
 
-    let mut column_names: Vec<String> = Vec::new();
+    let column_names = stream.columns();
+    let mut builder = Neo4jResultBuilder::new(column_names.clone());
+    let columns = builder.columns();
     let mut rows: Vec<Vec<BoltLike>> = Vec::new();
+
+    if let Some(capture) = &capture {
+        capture.publish(columns).map_err(make_query_error)?;
+    }
 
     loop {
         match stream.next().await {
             Ok(Some(row)) => {
-                if column_names.is_empty() {
-                    column_names = row
-                        .to_strict::<BTreeMap<String, serde::de::IgnoredAny>>()
-                        .map(|attributes| attributes.into_keys().collect())
-                        .map_err(make_query_error)?;
-                }
                 let values = column_names
                     .iter()
                     .map(|key| {
@@ -355,14 +376,38 @@ async fn execute_neo4j_query_with_intent(
                             .unwrap_or(BoltLike::Scalar(Value::Null))
                     })
                     .collect();
-                rows.push(values);
+                if let Some(capture) = &capture {
+                    let converted = builder.push_row(values);
+                    capture.append(&converted).map_err(make_query_error)?;
+                } else {
+                    rows.push(values);
+                }
             }
             Ok(None) => break,
             Err(e) => return Err(make_query_error(e)),
         }
     }
 
-    Ok(build_query_result(column_names, rows))
+    if let Some(capture) = capture {
+        let mut result = builder.finish();
+        capture.update_columns(result.table.columns.clone());
+        capture.finish(OperationState::Completed, None, None);
+        let status = capture.status();
+        result.table.rows = match status.result_id {
+            Some(id) => capture.page(id, 0, 100).map_err(make_query_error)?.result.rows,
+            None => Vec::new(),
+        };
+        result.table.metadata.operation_id = status.result_id.map(|id| id.to_string());
+        result.table.metadata.row_count = status.fetched_rows;
+        result.table.metadata.elapsed_ms = Some(status.elapsed_ms.into());
+        Ok(result)
+    } else {
+        let mut value_rows = Vec::with_capacity(rows.len());
+        for row in rows { value_rows.push(builder.push_row(row)); }
+        let mut result = builder.finish();
+        result.table.rows = value_rows;
+        Ok(result)
+    }
 }
 
 pub async fn expand_neo4j_neighbors(
@@ -534,6 +579,41 @@ mod tests {
             select_routing_destination(servers, RoutingIntent::Write),
             Some(("writer.internal".into(), 7687))
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Neo4j fixture"]
+    async fn captured_query_preserves_projection_order_and_pages_streamed_rows() {
+        use crate::test_support::required_env;
+        let mut profile = neo4j_profile(Neo4jScheme::Bolt);
+        if let ConnectionConfig::Neo4j { port, .. } = &mut profile.config {
+            *port = required_env("DBVERSE_TEST_NEO4J_PORT").parse().unwrap();
+        }
+        let password = required_env("DBVERSE_TEST_NEO4J_PASSWORD");
+        let capture = Arc::new(Operation::new());
+        let result = execute_neo4j_query_captured(
+            &profile,
+            Some(&password),
+            "UNWIND range(1, 105) AS i RETURN i AS z, i * 2 AS a",
+            capture.clone(),
+        ).await.unwrap();
+        assert_eq!(result.table.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["z", "a"]);
+        assert_eq!(result.table.rows.len(), 100);
+        assert_eq!(result.table.rows[0], vec![Value::Integer(1), Value::Integer(2)]);
+        assert_eq!(result.table.metadata.row_count, 105);
+        let id = capture.status().result_id.unwrap();
+        let last_page = capture.page(id, 100, 100).unwrap();
+        assert_eq!(last_page.result.rows.len(), 5);
+        assert_eq!(last_page.next_offset, None);
+
+        let empty = execute_neo4j_query_captured(
+            &profile,
+            Some(&password),
+            "UNWIND [] AS i RETURN i AS z, i + 1 AS a",
+            Arc::new(Operation::new()),
+        ).await.unwrap();
+        assert_eq!(empty.table.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["z", "a"]);
+        assert!(empty.table.rows.is_empty());
     }
 
     #[tokio::test]
