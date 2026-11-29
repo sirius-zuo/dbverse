@@ -7,7 +7,7 @@ A fast, cross-platform desktop database explorer built with Rust and Tauri. Conn
 - **Multi-database support** — SQLite, PostgreSQL, LanceDB, Redis, and Neo4j
 - **SQL safety guards** — Automatic statement classification (read-only, mutating, ambiguous) before execution
 - **Vector search** — Embed natural language queries with OpenAI and search LanceDB with nearest-neighbor indexing
-- **Redis browser** — Namespace tree sidebar, key preview for all data types (string, hash, list, set, zset, stream), TTL display, and command editor
+- **Redis browser** — Key pattern and type search, type-specific value editors, expiry controls, and command editor
 - **Table browsing** — Paginated data preview with sort, column filter, and global search for SQLite tables
 - **Connection profiles** — Save and manage database connections locally with JSON persistence
 - **Cross-platform** — macOS, Windows, and Linux via Tauri
@@ -134,10 +134,10 @@ cargo test                 # Rust unit tests only
 | Database | Connector | Features |
 |----------|-----------|----------|
 | **SQLite** | `rusqlite` | Query execution, paginated table and view browsing with sort and filter, table definitions, triggers, and foreign-key navigation |
-| **PostgreSQL** | `tokio-postgres` | Schema-qualified browsing, sortable and filterable previews, definitions and foreign-key navigation, TLS with optional identity verification, and exact numeric results |
-| **LanceDB** | `lancedb` | Paginated dataset browsing and nearest-neighbor search on the selected vector field with OpenAI-compatible embeddings |
-| **Redis** | `redis 0.27` | Key browser with namespace tree, all data types (string/hash/list/set/zset/stream), TTL, command editor |
-| **Neo4j** | `neo4rs` | Cypher editor, table and graph results, node and relationship inspector |
+| **PostgreSQL** | `tokio-postgres` | Schema-qualified browsing, sortable and filterable previews, definitions and foreign-key navigation, verified TLS, exact numeric results and estimated execution plans |
+| **LanceDB** | `lancedb` | Paginated dataset browsing, field and index metadata, full record and vector inspection, scalar filters, and nearest-neighbor search on the selected vector field |
+| **Redis** | `redis 0.27` | Namespace tree with pattern and type filters, typed editors for strings, hashes, lists, sets, sorted sets and streams, and separate expiry controls |
+| **Neo4j** | `neo4rs` | Cypher editor, table and graph results, node and relationship inspector, and paged neighbor expansion |
 
 For PostgreSQL, select **Require TLS and verify server identity** to verify the hostname and certificate. Enter a CA certificate path to trust a private CA, or leave it blank to use system trust roots.
 

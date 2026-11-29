@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Neo4jNode, Neo4jRelationship } from "../../api/types";
 
 export type Neo4jNodeInspectorSelection =
@@ -7,6 +8,7 @@ export type Neo4jNodeInspectorSelection =
 interface Props {
   selection: Neo4jNodeInspectorSelection;
   onClose(): void;
+  actions?: ReactNode;
 }
 
 function flattenProperties(properties: unknown): Array<{ key: string; value: string }> {
@@ -17,7 +19,7 @@ function flattenProperties(properties: unknown): Array<{ key: string; value: str
   }));
 }
 
-export function Neo4jNodeInspector({ selection, onClose }: Props) {
+export function Neo4jNodeInspector({ selection, onClose, actions }: Props) {
   const title =
     selection.kind === "node"
       ? selection.node.labels.join(", ") || "Node"
@@ -37,6 +39,7 @@ export function Neo4jNodeInspector({ selection, onClose }: Props) {
           ✕
         </button>
       </div>
+      {actions}
       {entries.length === 0 ? (
         <div className="table-preview-loading">No properties</div>
       ) : (

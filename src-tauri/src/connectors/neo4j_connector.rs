@@ -2,7 +2,8 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, Neo4jScheme};
 use crate::errors::{AppError, AppRuntimeError};
 use crate::neo4j_model::{
-    bolt_like_to_json, build_query_result, BoltLike, Neo4jNode, Neo4jQueryResult, Neo4jRelationship,
+    bolt_like_to_json, build_query_result, BoltLike, Neo4jNeighborPage, Neo4jNode, Neo4jQueryResult,
+    Neo4jRelationship,
 };
 use crate::result_model::Value;
 use neo4rs::{query, BoltType, ConfigBuilder, Graph};
@@ -169,6 +170,48 @@ pub async fn execute_neo4j_query(
     Ok(build_query_result(column_names, rows))
 }
 
+pub async fn expand_neo4j_neighbors(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    node_id: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<Neo4jNeighborPage, AppRuntimeError> {
+    // The Bolt version negotiated by neo4rs 0.8 exposes numeric identities.
+    // Keep them as strings across the UI boundary to preserve all bits.
+    let node: i64 = node_id.parse().map_err(make_query_error)?;
+    let after: i64 = cursor.map(str::parse).transpose().map_err(make_query_error)?.unwrap_or(-1);
+    let limit = limit.clamp(1, 100) as usize;
+    let (graph, _lease) = connect(profile, password).await?;
+    let mut stream = graph.execute(query(
+        "MATCH (n) WHERE id(n) = $node
+         MATCH (n)-[r]-() WHERE id(r) > $after
+         WITH DISTINCT r ORDER BY id(r) LIMIT $take
+         RETURN startNode(r) AS source, r AS edge, endNode(r) AS target, id(r) AS identity
+         ORDER BY identity",
+    ).param("node", node).param("after", after).param("take", limit as i64 + 1))
+        .await.map_err(make_query_error)?;
+    let columns = ["source", "edge", "target"];
+    let mut rows = Vec::with_capacity(limit);
+    let mut last = None;
+    let mut next_cursor = None;
+    while let Some(row) = stream.next().await.map_err(make_query_error)? {
+        if rows.len() == limit {
+            next_cursor = last.take();
+            continue;
+        }
+        last = Some(row.get::<i64>("identity").map_err(make_query_error)?.to_string());
+        let values = columns.iter().map(|column|
+            row.get::<BoltType>(column).map(bolt_type_to_bolt_like).map_err(make_query_error)
+        ).collect::<Result<Vec<_>, _>>()?;
+        rows.push(values);
+    }
+    Ok(Neo4jNeighborPage {
+        graph: build_query_result(columns.into_iter().map(str::to_owned).collect(), rows).graph,
+        next_cursor,
+    })
+}
+
 async fn list_single_text_column(
     profile: &ConnectionProfile,
     password: Option<&str>,
@@ -223,6 +266,48 @@ mod tests {
             last_used_at: None,
             ssh: None,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable Neo4j fixture"]
+    async fn neo4j_neighbors() {
+        use crate::test_support::required_env;
+        let mut profile = neo4j_profile(Neo4jScheme::Bolt);
+        if let ConnectionConfig::Neo4j { port, .. } = &mut profile.config {
+            *port = required_env("DBVERSE_TEST_NEO4J_PORT").parse().unwrap();
+        }
+        let password = required_env("DBVERSE_TEST_NEO4J_PASSWORD");
+        let (neo4j, _lease) = connect(&profile, Some(&password)).await.unwrap();
+        let fixture = Uuid::new_v4().to_string();
+        let create = "CREATE (n:NeighborTest {fixture:$fixture}), (m:NeighborTest {fixture:$fixture}),
+            (n)-[:NEIGHBOR {kind:'self'}]->(n), (n)-[:NEIGHBOR {kind:'out'}]->(m),
+            (n)-[:NEIGHBOR {kind:'parallel'}]->(m), (m)-[:NEIGHBOR {kind:'in'}]->(n)
+            WITH n UNWIND range(1, 107) AS item
+            CREATE (n)-[:NEIGHBOR]->(:NeighborTest {fixture:$fixture, item:item})
+            RETURN DISTINCT id(n) AS id";
+        let mut result = neo4j.execute(query(create).param("fixture", fixture.clone())).await.unwrap();
+        let node = result.next().await.unwrap().unwrap().get::<i64>("id").unwrap().to_string();
+        assert!(result.next().await.unwrap().is_none());
+        drop(result);
+
+        let page = expand_neo4j_neighbors(&profile, Some(&password), &node, None, 200).await.unwrap();
+        let mut edges = page.graph.relationships;
+        assert_eq!(edges.len(), 100);
+        let next = page.next_cursor.unwrap();
+        let more = expand_neo4j_neighbors(&profile, Some(&password), &node, Some(&next), 100).await.unwrap();
+        assert_eq!(more.graph.relationships.len(), 11);
+        assert!(more.next_cursor.is_none());
+        edges.extend(more.graph.relationships);
+        let reloaded = expand_neo4j_neighbors(&profile, Some(&password), &node, None, 1).await.unwrap();
+        assert_eq!(reloaded.graph.relationships[0].element_id, edges[0].element_id);
+        assert_eq!(edges.iter().map(|edge| &edge.element_id).collect::<std::collections::HashSet<_>>().len(), 111);
+        for kind in ["self", "out", "parallel", "in"] {
+            let edge = edges.iter().find(|edge| edge.properties["kind"] == kind).unwrap();
+            if kind != "in" { assert_eq!(edge.start_node_element_id, node); }
+            if kind == "in" || kind == "self" { assert_eq!(edge.end_node_element_id, node); }
+        }
+        neo4j.run(query("MATCH (n:NeighborTest {fixture:$fixture}) DETACH DELETE n")
+            .param("fixture", fixture)).await.unwrap();
     }
 
     #[test]

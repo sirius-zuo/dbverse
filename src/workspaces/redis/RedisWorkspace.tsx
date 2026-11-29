@@ -83,6 +83,7 @@ export function RedisWorkspace({ profile, initialPassword, selectedKey, onKeyPre
       {!selectedKey && <RedisResultView response={response} />}
       {selectedKey && (
         <RedisKeyPreview
+          key={selectedKey}
           profile={profile}
           redisKey={selectedKey}
           password={initialPassword}

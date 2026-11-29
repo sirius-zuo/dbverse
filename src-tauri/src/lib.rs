@@ -778,6 +778,7 @@ async fn redis_scan_keys(
     pattern: String,
     cursor: u64,
     count: u32,
+    key_type: Option<redis_model::RedisKeyType>,
 ) -> Result<RedisScanResult, AppRuntimeError> {
     connectors::redis_connector::scan_redis_keys(
         &profile,
@@ -785,6 +786,7 @@ async fn redis_scan_keys(
         &pattern,
         cursor,
         count,
+        key_type,
     )
     .await
 }
@@ -796,6 +798,18 @@ async fn redis_get_key(
     key: String,
 ) -> Result<RedisKeyInfo, AppRuntimeError> {
     connectors::redis_connector::get_redis_key(&profile, password.as_deref(), &key).await
+}
+
+#[tauri::command]
+async fn redis_edit_key(
+    profile: ConnectionProfile,
+    password: Option<String>,
+    key: String,
+    expected: redis_model::RedisKeyType,
+    edit: redis_model::RedisEdit,
+) -> Result<redis_model::RedisEditResult, AppRuntimeError> {
+    connectors::redis_connector::edit_redis_key(&profile, password.as_deref(), &key, expected, edit)
+        .await
 }
 
 #[tauri::command]
@@ -816,6 +830,19 @@ async fn neo4j_execute_query(
         result.table = capture_result(captures.inner(), owner, result.table).await?;
     }
     Ok(result)
+}
+
+#[tauri::command]
+async fn neo4j_expand_neighbors(
+    profile: ConnectionProfile,
+    password: Option<String>,
+    node_id: String,
+    cursor: Option<String>,
+    limit: u32,
+) -> Result<neo4j_model::Neo4jNeighborPage, AppRuntimeError> {
+    connectors::neo4j_connector::expand_neo4j_neighbors(
+        &profile, password.as_deref(), &node_id, cursor.as_deref(), limit,
+    ).await
 }
 
 #[tauri::command]
@@ -895,8 +922,10 @@ pub fn run() {
             redis_execute_command,
             redis_scan_keys,
             redis_get_key,
+            redis_edit_key,
             classify_cypher_statement,
             neo4j_execute_query,
+            neo4j_expand_neighbors,
             neo4j_list_labels,
             neo4j_list_relationship_types
         ])

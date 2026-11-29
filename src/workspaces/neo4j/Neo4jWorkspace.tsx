@@ -4,7 +4,7 @@ import { recordExecutedQuery } from "../../api/queryLibrary";
 import { useState, useEffect, useCallback } from "react";
 import type { ConnectionProfile, Neo4jQueryResult } from "../../api/types";
 import { classifyCypherStatement } from "../../api/tauri";
-import { neo4jExecuteQuery } from "../../api/neo4j";
+import { neo4jExecuteQuery, neo4jExpandNeighbors } from "../../api/neo4j";
 import { extractApiError } from "../../api/errors";
 import { Neo4jResultView } from "./Neo4jResultView";
 
@@ -98,7 +98,8 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
       />
       {message && <div className="error-banner">{message}</div>}
       <QueryLibrary profileId={profile.id} draft={cypher} onOpen={setCypher} />
-      <Neo4jResultView result={result} captureOwner={owner} />
+      <Neo4jResultView result={result} captureOwner={owner} expand={(node, cursor) =>
+        neo4jExpandNeighbors(profile, initialPassword ?? null, node, cursor)} />
     </section>
   );
 }

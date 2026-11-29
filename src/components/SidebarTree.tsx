@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema } from "../api/types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema, RedisKeyType } from "../api/types";
 import {
   sqliteListTables,
   sqliteListViews,
@@ -108,6 +108,9 @@ export function SidebarTree({
   const [redisError, setRedisError] = useState<string | null>(null);
   const [redisNextCursor, setRedisNextCursor] = useState<number>(0);
   const [redisLoadingMore, setRedisLoadingMore] = useState(false);
+  const [redisPattern, setRedisPattern] = useState("*");
+  const [redisType, setRedisType] = useState<RedisKeyType | "">("");
+  const redisScanGeneration = useRef(0);
   const isNeo4j = profile.config.kind === "neo4j";
   const [neo4jLabels, setNeo4jLabels] = useState<string[]>([]);
   const [neo4jLabelsLoading, setNeo4jLabelsLoading] = useState(true);
@@ -231,39 +234,30 @@ export function SidebarTree({
 
   // Load Redis keys
   useEffect(() => {
-    if (!isRedis) {
-      setRedisTree(null);
-      setRedisLoading(false);
-      setRedisError(null);
-      return;
-    }
-    if (sessionPassword === undefined) {
-      setRedisTree(null);
-      setRedisLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setRedisLoading(true);
+    const generation = ++redisScanGeneration.current;
+    setRedisTree(null);
+    setRedisNextCursor(0);
+    setRedisLoadingMore(false);
     setRedisError(null);
-    redisScanKeys(profile, sessionPassword || null, "*", 0, 200)
+    if (!isRedis || sessionPassword === undefined) {
+      setRedisLoading(false);
+      return;
+    }
+    setRedisLoading(true);
+    redisScanKeys(profile, sessionPassword || null, redisPattern || "*", 0, 200, redisType || null)
       .then((result) => {
-        if (cancelled) return;
+        if (generation !== redisScanGeneration.current) return;
         setRedisTree(parseRedisKeys(result.keys, redisSeparator));
         setRedisNextCursor(result.nextCursor);
         setRedisLoading(false);
       })
       .catch((err) => {
-        if (cancelled) return;
-        setRedisError(
-          typeof err === "object" && err !== null && "message" in err
-            ? String((err as Record<string, unknown>).message)
-            : "Failed to load Redis keys"
-        );
+        if (generation !== redisScanGeneration.current) return;
+        setRedisError(extractApiError(err, "Failed to load Redis keys"));
         setRedisLoading(false);
       });
-    return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRedis, profile.id, sessionPassword]);
+    return () => { redisScanGeneration.current++; };
+  }, [isRedis, profile, redisPattern, redisSeparator, redisType, sessionPassword]);
 
   // Load Neo4j labels and relationship types independently, so a failure in
   // one does not block the other (each tracks its own loading/error state).
@@ -305,8 +299,7 @@ export function SidebarTree({
   if (
     (sqlitePath && sqliteLoading) ||
     (lancedbPath && datasetsLoading) ||
-    (isPg && pgLoading) ||
-    (isRedis && redisLoading)
+    (isPg && pgLoading)
   ) {
     return <div className="sidebar-tree-loading">Loading...</div>;
   }
@@ -314,7 +307,6 @@ export function SidebarTree({
   if (sqliteError) return <div className="sidebar-tree-error">{sqliteError}</div>;
   if (datasetsError) return <div className="sidebar-tree-error">{datasetsError}</div>;
   if (isPg && pgError) return <div className="sidebar-tree-error">{pgError}</div>;
-  if (isRedis && redisError) return <div className="sidebar-tree-error">{redisError}</div>;
 
   const search = objectSearch.trim().toLocaleLowerCase();
   const matchesSearch = (name: string) => name.toLocaleLowerCase().includes(search);
@@ -369,6 +361,28 @@ export function SidebarTree({
       ))}
 
       {/* Redis namespace tree */}
+      {isRedis && sessionPassword !== undefined && (
+        <div className="redis-key-filters">
+          <label>Key pattern <input value={redisPattern} onChange={(event) => {
+            redisScanGeneration.current++;
+            setRedisPattern(event.target.value);
+          }} /></label>
+          <label>Key type <select aria-label="Key type" value={redisType} onChange={(event) => {
+            redisScanGeneration.current++;
+            setRedisType(event.target.value as RedisKeyType | "");
+          }}>
+            <option value="">All types</option>
+            <option value="string">String</option>
+            <option value="hash">Hash</option>
+            <option value="list">List</option>
+            <option value="set">Set</option>
+            <option value="zSet">Sorted set</option>
+            <option value="stream">Stream</option>
+          </select></label>
+        </div>
+      )}
+      {isRedis && redisLoading && <div className="sidebar-tree-loading">Loading...</div>}
+      {isRedis && redisError && <div className="sidebar-tree-error">{redisError}</div>}
       {isRedis && redisTree && redisTree.children.size > 0 && (
         <RedisNamespaceGroup
           node={redisTree}
@@ -381,25 +395,31 @@ export function SidebarTree({
           className="tree-load-more"
           disabled={redisLoadingMore}
           onClick={async () => {
+            const generation = redisScanGeneration.current;
             setRedisLoadingMore(true);
             try {
-              const result = await redisScanKeys(profile, sessionPassword || null, "*", redisNextCursor, 200);
+              const result = await redisScanKeys(
+                profile, sessionPassword || null, redisPattern || "*", redisNextCursor, 200, redisType || null,
+              );
+              if (generation !== redisScanGeneration.current) return;
               setRedisTree((prev) => {
                 const allKeys = collectKeys(prev ?? { label: "", fullKey: null, children: new Map() });
                 return parseRedisKeys([...allKeys, ...result.keys], redisSeparator);
               });
               setRedisNextCursor(result.nextCursor);
-            } catch {
-              // silently ignore load-more errors
+            } catch (error) {
+              if (generation === redisScanGeneration.current) {
+                setRedisError(extractApiError(error, "Failed to load more keys"));
+              }
             } finally {
-              setRedisLoadingMore(false);
+              if (generation === redisScanGeneration.current) setRedisLoadingMore(false);
             }
           }}
         >
           {redisLoadingMore ? "Loading…" : "Load more keys"}
         </button>
       )}
-      {isRedis && (!redisTree || redisTree.children.size === 0) && (
+      {isRedis && !redisLoading && !redisError && redisNextCursor === 0 && (!redisTree || redisTree.children.size === 0) && (
         <div className="sidebar-tree-empty">
           {sessionPassword === undefined ? "Open connection to browse keys" : "No keys found"}
         </div>

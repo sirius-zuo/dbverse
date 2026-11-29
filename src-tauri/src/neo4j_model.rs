@@ -41,6 +41,14 @@ pub struct Neo4jQueryResult {
     pub graph: Neo4jGraphData,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Neo4jNeighborPage {
+    #[serde(flatten)]
+    pub graph: Neo4jGraphData,
+    pub next_cursor: Option<String>,
+}
+
 /// Connector-agnostic stand-in for a `neo4rs::BoltType`, so the mapping and
 /// graph-extraction logic below can be unit-tested without a live Bolt
 /// connection. `neo4rs` values are converted into `BoltLike` at the

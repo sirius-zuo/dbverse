@@ -11,7 +11,7 @@ pub enum RedisResponse {
     Array { value: Vec<RedisResponse> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RedisKeyType {
     String,
@@ -21,6 +21,53 @@ pub enum RedisKeyType {
     ZSet,
     Stream,
     Unknown,
+}
+
+impl RedisKeyType {
+    pub fn as_redis(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Hash => "hash",
+            Self::List => "list",
+            Self::Set => "set",
+            Self::ZSet => "zset",
+            Self::Stream => "stream",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RedisEdit {
+    Change { change: RedisChange },
+    SetExpiry { seconds: u32 },
+    RemoveExpiry,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RedisChange {
+    SetString { value: String },
+    SetHashField { field: String, value: String },
+    DeleteHashField { field: String },
+    UpdateListItem { index: u32, value: String },
+    AppendListItem { value: String },
+    DeleteListItem { index: u32 },
+    AddSetMember { member: String },
+    DeleteSetMember { member: String },
+    SetSortedMember { member: String, score: f64 },
+    DeleteSortedMember { member: String },
+    AppendStream { fields: Vec<HashField> },
+    DeleteStream { id: String },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedisEditResult {
+    pub info: Option<RedisKeyInfo>,
+    pub outcome: String,
+    pub refresh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

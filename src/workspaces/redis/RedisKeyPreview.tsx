@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ConnectionProfile, RedisKeyInfo, RedisKeyType } from "../../api/types";
-import { redisGetKey } from "../../api/redis";
+import { redisEditKey, redisGetKey, type RedisEdit } from "../../api/redis";
+import { RedisValueEditor } from "./RedisValueEditor";
+import { extractApiError } from "../../api/errors";
 
 interface Props {
   profile: ConnectionProfile;
@@ -31,6 +33,11 @@ export function RedisKeyPreview({ profile, redisKey, password, prefetchedInfo, o
   const [info, setInfo] = useState<RedisKeyInfo | null>(prefetchedInfo ?? null);
   const [loading, setLoading] = useState(!prefetchedInfo);
   const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [seconds, setSeconds] = useState("");
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
 
   useEffect(() => {
     if (prefetchedInfo) {
@@ -59,6 +66,27 @@ export function RedisKeyPreview({ profile, redisKey, password, prefetchedInfo, o
   }, [redisKey]);
 
   const ttlLabel = info?.ttl != null ? `TTL: ${info.ttl}s` : "no expiry";
+  async function submit(edit: RedisEdit, confirm?: string) {
+    if (!info || busy || (confirm && !window.confirm(confirm))) return;
+    setBusy(true);
+    setEditError(null);
+    setOutcome(null);
+    try {
+      const result = await redisEditKey(profile, password ?? null, redisKey, info.keyType, edit);
+      setInfo(result.info);
+      const change = edit.kind === "change" ? edit.change.kind : edit.kind;
+      const message = change === "appendStream" ? `Appended stream entry ${result.outcome}.`
+        : change.startsWith("delete") ? (result.outcome === "0" ? "Nothing removed." : "Removed.")
+        : change === "removeExpiry" ? "Expiry removed."
+        : change === "setExpiry" ? "Expiry saved." : "Value saved.";
+      setOutcome(result.info || result.refreshError ? message : `${message} The key no longer exists.`);
+      if (result.refreshError) setEditError(`Refresh failed: ${result.refreshError}`);
+    } catch (error) {
+      setEditError(extractApiError(error, "Failed to edit key."));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <div className="table-preview">
@@ -78,7 +106,33 @@ export function RedisKeyPreview({ profile, redisKey, password, prefetchedInfo, o
       </div>
       {loading && <div className="table-preview-loading">Loading…</div>}
       {error && <div className="table-preview-error">{error}</div>}
-      {!loading && !error && info && <RedisKeyBody info={info} />}
+      {outcome && <div role="status">{outcome}</div>}
+      {editError && <div role="alert" className="table-preview-error">{editError}</div>}
+      {!loading && !error && info && <>
+        {info.keyType !== "unknown" && (
+          <div className="redis-key-controls">
+            <button type="button" onClick={() => setEditing(!editing)}>
+              {editing ? "Close editor" : "Edit value"}
+            </button>
+            <form onSubmit={(event) => {
+              event.preventDefault();
+              void submit({ kind: "setExpiry", seconds: Number(seconds) });
+            }}>
+              <label>Expiry (seconds) <input required min={1} max={4294967295} type="number"
+                value={seconds} onChange={(event) => setSeconds(event.target.value)} /></label>
+              <button disabled={busy}>Set expiry</button>
+              {info.ttl !== null && (
+                <button type="button" disabled={busy} onClick={() => void submit({ kind: "removeExpiry" })}>
+                  Remove expiry
+                </button>
+              )}
+            </form>
+          </div>
+        )}
+        {editing && <RedisValueEditor key={info.keyType} info={info} busy={busy}
+          submit={(change, confirm) => void submit({ kind: "change", change }, confirm)} />}
+        <RedisKeyBody info={info} />
+      </>}
     </div>
   );
 }
@@ -148,8 +202,8 @@ function RedisKeyBody({ info }: { info: RedisKeyInfo }) {
           {value.entries.map((entry) => (
             <div key={entry.id} className="redis-stream-entry">
               <div className="redis-stream-id">{entry.id}</div>
-              {entry.fields.map((f) => (
-                <div key={f.name} className="redis-stream-field">
+              {entry.fields.map((f, index) => (
+                <div key={index} className="redis-stream-field">
                   <span className="redis-stream-fname">{f.name}</span>
                   <span className="redis-stream-fval">{f.value}</span>
                 </div>

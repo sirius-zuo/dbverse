@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import type { Neo4jQueryResult } from "../../api/types";
+import type { ExpandNeo4jNeighbors } from "../../api/neo4j";
 import { ResultGrid } from "../../components/ResultGrid";
 import { Neo4jGraphView } from "./Neo4jGraphView";
 
 interface Props {
   result: Neo4jQueryResult | null;
   captureOwner?: string | null;
+  expand?: ExpandNeo4jNeighbors;
 }
 
-export function Neo4jResultView({ result, captureOwner }: Props) {
+export function Neo4jResultView({ result, captureOwner, expand }: Props) {
   const [tab, setTab] = useState<"table" | "graph">("table");
 
   useEffect(() => {
@@ -45,7 +47,7 @@ export function Neo4jResultView({ result, captureOwner }: Props) {
         } : undefined} /> : <div className="result-empty">No rows</div>
       )}
       {tab === "graph" && (
-        hasGraph ? <Neo4jGraphView graph={result.graph} /> : <div className="neo4j-graph-empty">No graph data</div>
+        hasGraph ? <Neo4jGraphView graph={result.graph} expand={expand} /> : <div className="neo4j-graph-empty">No graph data</div>
       )}
     </div>
   );
