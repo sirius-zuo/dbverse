@@ -82,22 +82,32 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn profile_catalog_path() -> PathBuf {
-    std::env::current_dir()
-        .expect("current directory")
-        .join(".dbverse")
-        .join("profiles.json")
+fn profile_catalog_path(app: &tauri::AppHandle) -> Result<PathBuf, AppRuntimeError> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|error| {
+        AppRuntimeError::User(AppError::query_failed(
+            "Could not locate the app data directory.",
+            error,
+        ))
+    })?;
+    Ok(profiles::catalog_path(
+        &data_dir,
+        std::env::current_dir().ok().as_deref(),
+    ))
 }
 
 #[tauri::command]
-fn list_connections() -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
-    load_profiles(&profile_catalog_path())
+fn list_connections(app: tauri::AppHandle) -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
+    load_profiles(&profile_catalog_path(&app)?)
 }
 
 #[tauri::command]
-fn save_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
+fn save_connection(
+    app: tauri::AppHandle,
+    profile: ConnectionProfile,
+) -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
     validate_profile(&profile)?;
-    let path = profile_catalog_path();
+    let path = profile_catalog_path(&app)?;
     let mut profiles = load_profiles(&path)?;
     profiles.retain(|existing| existing.id != profile.id);
     profiles.push(profile);
@@ -106,8 +116,11 @@ fn save_connection(profile: ConnectionProfile) -> Result<Vec<ConnectionProfile>,
 }
 
 #[tauri::command]
-fn delete_connection(profile_id: uuid::Uuid) -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
-    let path = profile_catalog_path();
+fn delete_connection(
+    app: tauri::AppHandle,
+    profile_id: uuid::Uuid,
+) -> Result<Vec<ConnectionProfile>, AppRuntimeError> {
+    let path = profile_catalog_path(&app)?;
     let mut profiles = load_profiles(&path)?;
     profiles.retain(|existing| existing.id != profile_id);
     save_profiles(&path, &profiles)?;

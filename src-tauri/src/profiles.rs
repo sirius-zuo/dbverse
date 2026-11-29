@@ -1,7 +1,20 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, DatabaseKind};
 use crate::errors::{AppError, AppErrorCategory, AppRuntimeError};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn catalog_path(data_dir: &Path, working_dir: Option<&Path>) -> PathBuf {
+    let catalog = data_dir.join("profiles.json");
+    if !catalog.exists() {
+        if let Some(legacy) = working_dir
+            .map(|dir| dir.join(".dbverse").join("profiles.json"))
+            .filter(|path| path.is_file())
+        {
+            return legacy;
+        }
+    }
+    catalog
+}
 
 pub fn validate_profile(profile: &ConnectionProfile) -> Result<(), AppRuntimeError> {
     match (&profile.kind, &profile.config) {
@@ -114,6 +127,23 @@ mod tests {
     use super::*;
     use crate::domain::{PostgresSslMode, Neo4jScheme};
     use uuid::Uuid;
+
+    #[test]
+    fn uses_app_data_for_new_catalogs_and_keeps_existing_catalogs_accessible() {
+        let temp = tempfile::tempdir().unwrap();
+        let working_dir = temp.path().join("launch");
+        let data_dir = temp.path().join("app-data");
+        let catalog = data_dir.join("profiles.json");
+        let legacy = working_dir.join(".dbverse").join("profiles.json");
+
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), catalog);
+        save_profiles(&legacy, &[]).unwrap();
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), legacy);
+
+        save_profiles(&catalog, &[]).unwrap();
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), catalog);
+        assert_eq!(catalog_path(&data_dir, None), catalog);
+    }
 
     #[test]
     fn accepts_valid_postgres_profile() {
