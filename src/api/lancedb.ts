@@ -7,6 +7,22 @@ export interface LanceSearchRequest {
   vectorField: string;
   vector: number[];
   topK: number;
+  filters?: LanceFilter[];
+}
+
+export type LanceFilterOp = "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "isNull" | "isNotNull";
+export interface LanceFilter {
+  field: string;
+  operator: LanceFilterOp;
+  value: string;
+}
+export interface LanceDatasetDetails {
+  fields: Array<{ name: string; databaseType: string; dimension: number | null; filterable: boolean }>;
+  indexes: Array<{ name: string; kind: string; columns: string[] }>;
+}
+
+export function describeLanceDataset(path: string, table: string): Promise<LanceDatasetDetails> {
+  return invoke("lancedb_describe_dataset", { path, table });
 }
 
 export function searchLanceDb(
@@ -30,6 +46,7 @@ export interface LanceDbQueryRequest {
   limit: number;
   sortColumn: string | null;
   sortDirection: string | null;
+  filters?: LanceFilter[];
 }
 
 export function listLanceDbDatasets(

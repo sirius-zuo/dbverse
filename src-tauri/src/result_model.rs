@@ -45,7 +45,7 @@ pub enum Value {
     DateTime(String),
     Json(serde_json::Value),
     Binary(Vec<u8>),
-    Vector(Vec<f32>),
+    Vector(Vec<f64>),
     DatabaseSpecific(String),
     Unsupported(String),
     Undecodable(String),

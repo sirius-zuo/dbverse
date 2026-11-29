@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { BrowseSpec } from "./catalog";
 import type { OperationState, OperationStatus, ResultPage } from "./session";
 import type { ColumnFilter, ConnectionProfile } from "./types";
+import type { LanceFilter } from "./lancedb";
 
 export type ExportFormat = "csv" | "json";
 export type ExportScope = { kind: "page"; start: number; length: number } | { kind: "full" };
@@ -20,7 +21,7 @@ export type PreviewRequest =
   | { kind: "catalog"; request: BrowseSpec }
   | { kind: "sqliteSorted"; table: string; sortColumn: string | null; sortDirection: string | null;
       filters: [string, ColumnFilter["op"], string][]; globalSearch: string | null }
-  | { kind: "lance"; table: string };
+  | { kind: "lance"; table: string; filters?: LanceFilter[] };
 
 export function startCapturedPreview(owner: string, profile: ConnectionProfile,
   request: PreviewRequest, password?: string): Promise<void> {

@@ -1,11 +1,12 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useMemo } from "react";
 import type { ConnectionProfile, ResultSet, DatasetSelection } from "../../api/types";
 import { embedTextOpenAI } from "../../api/embeddings";
-import { searchLanceDb, describeLanceDbVectors } from "../../api/lancedb";
+import { searchLanceDb, type LanceFilter } from "../../api/lancedb";
 import { extractApiError } from "../../api/errors";
 import { useCapturedPreview } from "../../components/useCapturedPreview";
 import { useResultCapture } from "../../components/useResultCapture";
-import { ResultGrid } from "../../components/ResultGrid";
+import { LanceRecordView } from "./LanceRecordView";
+import { LanceMetadata, useLanceMetadata } from "./LanceMetadata";
 
 interface LanceDbWorkspaceProps {
   profile: ConnectionProfile;
@@ -27,31 +28,17 @@ export function LanceDbWorkspace({
   const [model, setModel] = useState("text-embedding-3-small");
   const [table, setTable] = useState("");
   const [vectorField, setVectorField] = useState("");
-  const [vectorColumns, setVectorColumns] = useState<Awaited<ReturnType<typeof describeLanceDbVectors>>>([]);
-  const [vectorMessage, setVectorMessage] = useState<string | null>(null);
+  const [filters, setFilters] = useState<LanceFilter[]>([]);
+  const metadata = useLanceMetadata(path, table.trim());
+  const vectorColumns = metadata?.details?.fields.filter((field) => field.dimension !== null) ?? [];
+  const chosenVector = vectorColumns.find((field) => field.name === vectorField)?.name
+    ?? vectorColumns.find((field) => field.name === "vector")?.name ?? vectorColumns[0]?.name ?? "";
   const [topK, setTopK] = useState(10);
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<ResultSet | null>(null);
   const [running, setRunning] = useState(false);
   const { owner, executeCaptured } = useResultCapture();
   const [message, setMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    const name = table.trim();
-    if (!path || !name) return;
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      describeLanceDbVectors(path, name).then((columns) => {
-        if (cancelled) return;
-        setVectorColumns(columns);
-        setVectorField(columns.find((column) => column.name === "vector")?.name ?? columns[0]?.name ?? "");
-        setVectorMessage(columns.length ? null : "This table has no vector fields.");
-      }).catch((error: unknown) => {
-        if (!cancelled) setVectorMessage(extractApiError(error, "Could not read vector fields."));
-      });
-    }, 200);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [path, table]);
 
   async function runEmbeddingSearch() {
     if (running) return;
@@ -61,7 +48,8 @@ export function LanceDbWorkspace({
       const result = await executeCaptured(async (owner) => {
         const embedding = await embedTextOpenAI(baseUrl, apiKey, model, query);
         return searchLanceDb({
-          path, table: table.trim(), vectorField, vector: embedding.vector, topK,
+          path, table: table.trim(), vectorField: chosenVector, vector: embedding.vector, topK,
+          ...(filters.length ? { filters } : {}),
         }, owner);
       });
       if (result) setResult(result);
@@ -81,7 +69,7 @@ export function LanceDbWorkspace({
         </div>
         <button
           onClick={runEmbeddingSearch}
-          disabled={running || !!selectedDataset || !baseUrl.trim() || !query.trim() || !vectorField}
+          disabled={running || !!selectedDataset || !baseUrl.trim() || !query.trim() || !chosenVector}
         >
           Embed + Search
         </button>
@@ -128,16 +116,15 @@ export function LanceDbWorkspace({
                 value={table}
                 onChange={(event) => {
                   setTable(event.target.value);
-                  setVectorColumns([]);
                   setVectorField("");
-                  setVectorMessage(null);
+                  setFilters([]);
                 }}
               />
             </label>
             <label className="field-label">
               Vector field
               <select
-                value={vectorField}
+                value={chosenVector}
                 onChange={(event) => setVectorField(event.target.value)}
                 disabled={vectorColumns.length === 0}
               >
@@ -167,10 +154,12 @@ export function LanceDbWorkspace({
           </label>
         </>
       )}
-      {vectorMessage && !selectedDataset && <div className="error-banner">{vectorMessage}</div>}
+      {!selectedDataset && <LanceMetadata key={table.trim()} details={metadata?.details ?? null}
+        filters={filters} onChange={setFilters} />}
+      {metadata?.error && !selectedDataset && <div className="error-banner">{metadata.error}</div>}
       {message ? <div className="error-banner">{message}</div> : null}
       {result && <p className="lancedb-results-label">Query results</p>}
-      <ResultGrid result={result} exportData={owner && result?.metadata.operationId ? {
+      <LanceRecordView result={result} exportData={owner && result?.metadata.operationId ? {
         source: { kind: "capture", owner, result: result.metadata.operationId },
         start: 0, complete: true,
       } : undefined} />
@@ -189,7 +178,12 @@ function DatasetPreview({
 }) {
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
-  const request = useMemo(() => ({ kind: "lance" as const, table: datasetName }), [datasetName]);
+  const [filters, setFilters] = useState<LanceFilter[]>([]);
+  const path = profile.config.kind === "lancedb" ? profile.config.path : "";
+  const metadata = useLanceMetadata(path, datasetName);
+  const request = useMemo(() => ({ kind: "lance" as const, table: datasetName,
+    ...(filters.length ? { filters } : {}),
+  }), [datasetName, filters]);
   const preview = useCapturedPreview(profile, request, page * pageSize, pageSize);
   const dataLoading = preview.loading;
   const dataError = preview.error;
@@ -224,12 +218,14 @@ function DatasetPreview({
         </select>
       </div>
 
+      <LanceMetadata details={metadata?.details ?? null} filters={filters}
+        onChange={(filters) => { setFilters(filters); setPage(0); }} />
       {/* Data */}
       {dataError && (
         <div className="table-preview-error">{dataError}</div>
       )}
       {!dataLoading && dataResult && (
-        <ResultGrid result={dataResult} exportData={preview.source && preview.page ? {
+        <LanceRecordView result={dataResult} exportData={preview.source && preview.page ? {
           source: preview.source, start: preview.page.start, complete: preview.complete,
         } : undefined} />
       )}

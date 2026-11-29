@@ -71,3 +71,16 @@ export function setTransactionMode(session: string, mode: TransactionMode): Prom
 export function finishTransaction(session: string, action: TransactionAction): Promise<TransactionState> {
   return invoke("finish_transaction", { session, action });
 }
+
+export interface PlanNode {
+  operation: string;
+  relation: string | null;
+  startupCost: number;
+  totalCost: number;
+  estimatedRows: number;
+  children: PlanNode[];
+}
+
+export function explainRead(session: string, sql: string): Promise<PlanNode> {
+  return invoke("explain_read", { session, sql });
+}

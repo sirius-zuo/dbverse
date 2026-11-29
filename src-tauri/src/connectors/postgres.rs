@@ -284,10 +284,73 @@ pub(crate) fn postgres_row(row: &tokio_postgres::Row) -> Vec<Value> {
     }).collect()
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanNode {
+    #[serde(rename(deserialize = "Node Type"))]
+    operation: String,
+    #[serde(rename(deserialize = "Relation Name"))]
+    relation: Option<String>,
+    #[serde(rename(deserialize = "Startup Cost"))]
+    startup_cost: f64,
+    #[serde(rename(deserialize = "Total Cost"))]
+    total_cost: f64,
+    #[serde(rename(deserialize = "Plan Rows"))]
+    estimated_rows: f64,
+    #[serde(default, rename(deserialize = "Plans"))]
+    children: Vec<PlanNode>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ExplainError {
+    #[error("Select one read query to explain.")]
+    NotReadQuery,
+    #[error("PostgreSQL did not return an estimated plan.")]
+    NoPlan,
+    #[error(transparent)]
+    Query(#[from] tokio_postgres::Error),
+    #[error(transparent)]
+    InvalidPlan(#[from] serde_json::Error),
+}
+
+pub(crate) async fn explain_read(client: &Client, sql: &str) -> Result<PlanNode, ExplainError> {
+    use sqlparser::{ast::Statement, dialect::PostgreSqlDialect, parser::Parser};
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|_| ExplainError::NotReadQuery)?;
+    if !matches!(statements.as_slice(), [Statement::Query(_)])
+        || crate::query_safety::classify_sql(sql).safety != crate::query_safety::StatementSafety::ReadOnly
+    {
+        return Err(ExplainError::NotReadQuery);
+    }
+    let prepared = client.prepare(&format!("EXPLAIN (FORMAT JSON) {}", statements[0])).await?;
+    let row = client.query_one(&prepared, &[]).await?;
+    let payload: serde_json::Value = row.try_get(0)?;
+    let plan = payload.get(0).and_then(|entry| entry.get("Plan")).ok_or(ExplainError::NoPlan)?;
+    Ok(serde_json::from_value(plan.clone())?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{domain::DatabaseKind, test_support};
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL fixture"]
+    async fn pg_estimated_plan() {
+        let config = test_support::required_env("DBVERSE_TEST_PG_URL").parse::<Config>().unwrap();
+        let password = config.get_password().map(|value| std::str::from_utf8(value).unwrap());
+        let profile = fixture_profile(&config, PostgresSslMode::Require, None);
+        let (client, _driver) = open_postgres(&profile, password, None).await.unwrap();
+        client.batch_execute("CREATE TEMP SEQUENCE explain_fixture; CREATE TEMP TABLE parent(id int);
+            CREATE TEMP TABLE child(id int);").await.unwrap();
+        let plan = explain_read(&client, "SELECT nextval('explain_fixture') FROM parent JOIN child USING(id)").await.unwrap();
+        assert!(!plan.operation.is_empty());
+        assert!(plan.total_cost >= plan.startup_cost);
+        assert!(!plan.children.is_empty());
+        assert!(!client.query_one("SELECT is_called FROM explain_fixture", &[]).await.unwrap().get::<_, bool>(0));
+        for sql in ["DELETE FROM parent", "SELECT 1; SELECT 2", "CALL invalid()", "WITH w AS (DELETE FROM child RETURNING id) SELECT * FROM w"] {
+            assert!(explain_read(&client, sql).await.is_err(), "{sql}");
+        }
+    }
 
     fn fixture_profile(
         config: &Config,

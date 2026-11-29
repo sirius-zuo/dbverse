@@ -274,6 +274,15 @@ async fn finish_transaction(
     store.finish_transaction(session, action).await.map_err(session_error)
 }
 
+#[tauri::command]
+async fn explain_read(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    sql: String,
+) -> Result<connectors::postgres::PlanNode, AppRuntimeError> {
+    store.explain(session, sql).await.map_err(session_error)
+}
+
 async fn with_query_library<T: Send + 'static>(
     app: tauri::AppHandle,
     query: impl FnOnce(query_library::Library) -> Result<T, query_library::LibraryError> + Send + 'static,
@@ -537,6 +546,14 @@ async fn lancedb_describe_vectors(
             operation_id: None,
         })
     })
+}
+
+#[tauri::command]
+async fn lancedb_describe_dataset(
+    path: String,
+    table: String,
+) -> Result<connectors::lancedb::LanceDatasetDetails, AppRuntimeError> {
+    connectors::lancedb::describe_lance_dataset(&path, &table).await.map_err(catalog_error)
 }
 
 #[tauri::command]
@@ -860,6 +877,7 @@ pub fn run() {
             tab_transaction,
             set_transaction_mode,
             finish_transaction,
+            explain_read,
             query_library,
             record_executed_query,
             save_named_query,
@@ -872,6 +890,7 @@ pub fn run() {
             search_lancedb,
             lancedb_list_datasets,
             lancedb_describe_vectors,
+            lancedb_describe_dataset,
             lancedb_query_dataset,
             redis_execute_command,
             redis_scan_keys,

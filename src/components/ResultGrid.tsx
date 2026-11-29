@@ -7,6 +7,7 @@ interface ResultGridProps {
   result: ResultSet | null;
   exportData?: { source: ExportSource; start: number; complete: boolean };
   renderRowActions?(row: ResultValue[]): ReactNode;
+  rowActionLabel?: string;
 }
 
 function renderValue(value: ResultValue): string {
@@ -56,7 +57,7 @@ function copySelection(result: ResultSet, selection: Selection): string {
   return rows.map((row) => row.map(field).join("\t")).join("\n");
 }
 
-export function ResultGrid({ result, exportData, renderRowActions }: ResultGridProps) {
+export function ResultGrid({ result, exportData, renderRowActions, rowActionLabel = "Related rows" }: ResultGridProps) {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; value: ResultValue } | null>(null);
   const [highlighted, setHighlighted] = useState<Selection | null>(null);
   const [copyError, setCopyError] = useState(false);
@@ -128,7 +129,7 @@ export function ResultGrid({ result, exportData, renderRowActions }: ResultGridP
             <small>{column.databaseType ?? column.valueType}</small>
           </div>
         ))}
-        {renderRowActions && <div className="result-cell" role="columnheader">Related rows</div>}
+        {renderRowActions && <div className="result-cell" role="columnheader">{rowActionLabel}</div>}
       </div>
       {result.rows.map((row, rowIndex) => (
         <div key={rowIndex} className="result-row" role="row">

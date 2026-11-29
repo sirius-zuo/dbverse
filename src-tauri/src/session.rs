@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     connectors::{
-        postgres::{open_postgres, postgres_columns, postgres_row, PostgresCancel, PostgresDriver},
+        postgres::{explain_read, open_postgres, postgres_columns, postgres_row, ExplainError, PlanNode, PostgresCancel, PostgresDriver},
         sqlite::SqliteConnector,
     },
     domain::{ConnectionConfig, ConnectionProfile},
@@ -109,6 +109,7 @@ struct Work {
 
 enum Request {
     Run(Work),
+    Explain(String, oneshot::Sender<Result<PlanNode, SessionError>>),
     Control(
         Control,
         oneshot::Sender<Result<TransactionState, SessionError>>,
@@ -301,23 +302,17 @@ impl SessionStore {
         self.control(id, Control::Finish(action)).await
     }
 
+    pub(crate) async fn explain(&self, id: Uuid, sql: String) -> Result<PlanNode, SessionError> {
+        let session = self.session(id)?;
+        let (send, receive) = oneshot::channel();
+        let _guard = session.enqueue_control(Request::Explain(sql, send))?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
     async fn control(&self, id: Uuid, control: Control) -> Result<TransactionState, SessionError> {
         let session = self.session(id)?;
         let (send, receive) = oneshot::channel();
-        let _guard = {
-            let current = session.current.lock().expect("current operation");
-            if current.as_ref().is_some_and(|operation| operation.busy())
-                || session.controlling.swap(true, Ordering::AcqRel)
-            {
-                return Err(SessionError::Busy);
-            }
-            let guard = ControlGuard(&session.controlling);
-            session
-                .queue
-                .try_send(Request::Control(control, send))
-                .map_err(|_| SessionError::Closed)?;
-            guard
-        };
+        let _guard = session.enqueue_control(Request::Control(control, send))?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
@@ -343,6 +338,17 @@ impl SessionStore {
 }
 
 impl Session {
+    fn enqueue_control(&self, request: Request) -> Result<ControlGuard<'_>, SessionError> {
+        let current = self.current.lock().expect("current operation");
+        if current.as_ref().is_some_and(|operation| operation.busy())
+            || self.controlling.swap(true, Ordering::AcqRel) {
+            return Err(SessionError::Busy);
+        }
+        let guard = ControlGuard(&self.controlling);
+        self.queue.try_send(request).map_err(|_| SessionError::Closed)?;
+        Ok(guard)
+    }
+
     fn operation(&self, id: Uuid) -> Result<Arc<Operation>, SessionError> {
         self.current
             .lock()
@@ -434,6 +440,7 @@ fn sqlite_worker(
                 set_phase(&tx, sqlite_phase(&connection));
                 finish(&work.operation, result, false);
             }
+            Request::Explain(_, reply) => { let _ = reply.send(Err(SessionError::Unsupported)); }
             Request::Control(control, reply) => {
                 let decision = transaction_command(&tx, control);
                 let result = decision.and_then(|action| {
@@ -578,6 +585,16 @@ async fn postgres_worker(
     while let Some(message) = inbox.recv().await {
         match message {
             Request::Run(work) => run_postgres_transaction(&client, work, &tx).await,
+            Request::Explain(sql, reply) => {
+                let result = explain_read(&client, &sql).await;
+                if let Err(ExplainError::Query(error)) = &result {
+                    let phase = tx.lock().expect("transaction").phase;
+                    if phase == TransactionPhase::Pending {
+                        set_phase(&tx, if pg_connection_lost(error) { TransactionPhase::Unknown } else { TransactionPhase::Failed });
+                    }
+                }
+                let _ = reply.send(result.map_err(|error| SessionError::Transaction(error.to_string())));
+            }
             Request::Control(control, reply) => {
                 let result = match transaction_command(&tx, control) {
                     Ok(Some(action)) => postgres_finish(&client, &tx, action).await,

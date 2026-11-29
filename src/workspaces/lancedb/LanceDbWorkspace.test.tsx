@@ -3,14 +3,14 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { LanceDbWorkspace } from "./LanceDbWorkspace";
-import { describeLanceDbVectors, searchLanceDb } from "../../api/lancedb";
+import { describeLanceDataset, searchLanceDb } from "../../api/lancedb";
 import { embedTextOpenAI } from "../../api/embeddings";
 import { capturedPreviewStatus, readCapturedPage, startCapturedPreview } from "../../api/transfer";
 import type { ConnectionProfile } from "../../api/types";
 
 vi.mock("../../api/lancedb", () => ({
   queryLanceDbDataset: vi.fn(),
-  describeLanceDbVectors: vi.fn(),
+  describeLanceDataset: vi.fn(),
   searchLanceDb: vi.fn(),
 }));
 
@@ -34,6 +34,7 @@ vi.mock("../../api/transfer", async (original) => ({
 }));
 
 beforeEach(() => {
+  vi.mocked(describeLanceDataset).mockResolvedValue({ fields: [], indexes: [] });
   const totals = new Map<string, number>();
   vi.mocked(startCapturedPreview).mockImplementation(async (owner, _profile, request) => {
     if (request.kind !== "lance") throw new Error("expected a LanceDB dataset");
@@ -52,6 +53,25 @@ beforeEach(() => {
       metadata: { rowCount: length, elapsedMs: null, operationId: null, notice: null },
     } };
   });
+});
+
+it("restarts browsing at page one when a metadata filter changes", async () => {
+  vi.mocked(describeLanceDataset).mockResolvedValue({
+    fields: [{ name: "id", dimension: null, databaseType: "int64", filterable: true }],
+    indexes: [{ name: "id_idx", kind: "BTree", columns: ["id"] }],
+  });
+  const user = userEvent.setup();
+  render(<LanceDbWorkspace profile={profile} selectedDataset={{ profileId: profile.id, datasetName: "large" }}
+    onDatasetPreviewClose={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: "3" }));
+  await screen.findByText("101-101 of 101");
+  await user.click(await screen.findByText("Metadata filters"));
+  await user.selectOptions(screen.getByLabelText("Field"), "id");
+  await user.type(screen.getByLabelText("Value"), "12");
+  await user.click(screen.getByRole("button", { name: "Apply filter" }));
+  expect(await screen.findByText("1-50 of 101")).toBeInTheDocument();
+  expect(startCapturedPreview).toHaveBeenLastCalledWith(expect.any(String), profile,
+    { kind: "lance", table: "large", filters: [{ field: "id", operator: "eq", value: "12" }] }, undefined);
 });
 
 it("pages beyond the first batch and resets on switching datasets", async () => {
@@ -73,10 +93,10 @@ it("pages beyond the first batch and resets on switching datasets", async () => 
 });
 
 it("selects a vector column from the table schema and searches it", async () => {
-  vi.mocked(describeLanceDbVectors).mockResolvedValue([
-    { name: "first_vector", dimension: 2 },
-    { name: "second_vector", dimension: 2 },
-  ]);
+  vi.mocked(describeLanceDataset).mockResolvedValue({ fields: [
+    { name: "first_vector", dimension: 2, databaseType: "FixedSizeList", filterable: false },
+    { name: "second_vector", dimension: 2, databaseType: "FixedSizeList", filterable: false },
+  ], indexes: [] });
   vi.mocked(embedTextOpenAI).mockResolvedValue({ vector: [0, 0], dimensions: 2, model: "text-embedding-3-small" });
   vi.mocked(searchLanceDb).mockResolvedValue({
     columns: [],

@@ -109,7 +109,7 @@ fn make_safe_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn export_value(value: &Value) -> serde_json::Value {
+pub(crate) fn export_value(value: &Value) -> serde_json::Value {
     use serde_json::{json, Value as Json};
     match value {
         Value::Null => Json::Null,

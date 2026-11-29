@@ -7,7 +7,7 @@ use tokio_postgres::types::ToSql;
 use crate::{
     catalog::{pg_preview_sql, sqlite_preview_sql, BrowseSpec},
     connectors::{
-        lancedb::arrow_value_to_result_value,
+        lancedb::{arrow_value_to_result_value, lance_filter_sql, LanceFilter},
         postgres::{open_postgres, postgres_columns, postgres_row},
         sqlite::SqliteConnector,
     },
@@ -36,6 +36,8 @@ pub(crate) enum PreviewRequest {
     },
     Lance {
         table: String,
+        #[serde(default)]
+        filters: Vec<LanceFilter>,
     },
 }
 
@@ -59,8 +61,8 @@ pub(crate) async fn collect_preview(
         (ConnectionConfig::Postgresql { .. }, PreviewRequest::Catalog { request }) => {
             postgres_preview(&profile, password.as_deref(), &request, &operation).await
         }
-        (ConnectionConfig::Lancedb { path }, PreviewRequest::Lance { table }) => {
-            lance_preview(path, &table, &operation).await
+        (ConnectionConfig::Lancedb { path }, PreviewRequest::Lance { table, filters }) => {
+            lance_preview(path, &table, &filters, &operation).await
         }
         _ => Err("This database does not support that preview.".into()),
     };
@@ -156,11 +158,16 @@ async fn postgres_preview(
     Ok(())
 }
 
-async fn lance_preview(path: &str, table: &str, operation: &Operation) -> Result<(), PreviewError> {
-    use lancedb::query::ExecutableQuery;
+async fn lance_preview(path: &str, table: &str, filters: &[LanceFilter], operation: &Operation) -> Result<(), PreviewError> {
+    use lancedb::query::{ExecutableQuery, QueryBase};
     let db = lancedb::connect(path).execute().await?;
     let table = db.open_table(table).execute().await?;
-    let mut rows = table.query().execute().await?;
+    let schema = table.schema().await?;
+    let mut query = table.query();
+    if let Some(filter) = lance_filter_sql(&schema, filters)? {
+        query = query.only_if(filter);
+    }
+    let mut rows = query.execute().await?;
     operation.publish(
         rows.schema()
             .fields()
