@@ -145,6 +145,8 @@ Redis also offers verified TLS with an optional CA file. For an SSH bastion, ena
 
 SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you switch tabs. Open **History and saved queries** to search execution history or save a named query. In SQL editors, **Run** or Ctrl/Cmd+Enter executes the selection or the statement at the cursor. Completion uses the connected database's visible catalog.
 
+SQLite and PostgreSQL use one SQL session per open tab. Use **Stop** to request database-side cancellation or **More** to read the next page of the original query result. The result status shows elapsed time and the number of rows fetched or affected.
+
 ## Extending dbverse
 
 Adding a new database requires two things:

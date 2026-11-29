@@ -5,8 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { listConnections } from "./api/profiles";
-import { sqliteExecuteFileQuery } from "./api/sqlite";
-import type { ConnectionProfile, ResultSet } from "./api/types";
+import { pollOperation, readPage, startSql, type OperationStatus } from "./api/session";
+import type { ConnectionProfile } from "./api/types";
 
 vi.mock("./api/tauri", () => ({
   appVersion: () => Promise.resolve("0.1.0"),
@@ -17,7 +17,14 @@ vi.mock("./api/profiles", () => ({
   saveConnection: (p: unknown) => Promise.resolve([p]),
   deleteConnection: () => Promise.resolve([]),
 }));
-vi.mock("./api/sqlite", () => ({ sqliteExecuteFileQuery: vi.fn() }));
+vi.mock("./api/session", async (original) => ({
+  ...await original<typeof import("./api/session")>(),
+  openSqlSession: vi.fn(async (profile: ConnectionProfile) => profile.id),
+  startSql: vi.fn().mockResolvedValue("operation"),
+  pollOperation: vi.fn(),
+  readPage: vi.fn(),
+  closeSqlSession: vi.fn().mockResolvedValue(undefined),
+}));
 
 describe("App", () => {
   it("shows the db type picker on cold start", () => {
@@ -38,9 +45,17 @@ describe("App", () => {
       id: name, kind: "sqlite", displayName: name,
       config: { kind: "sqlite", path: `/tmp/${name}.db` }, secretRefs: [], lastUsedAt: null,
     });
-    let finish!: (result: ResultSet) => void;
+    let finish!: (status: OperationStatus) => void;
     vi.mocked(listConnections).mockResolvedValueOnce([profile("First"), profile("Second")]);
-    vi.mocked(sqliteExecuteFileQuery).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(pollOperation).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(readPage).mockResolvedValueOnce({
+      start: 0, nextOffset: null,
+      result: {
+        columns: [{ name: "answer", valueType: "text", databaseType: null }],
+        rows: [[{ type: "text", value: "first result" }]],
+        metadata: { rowCount: 1, elapsedMs: null, operationId: null, notice: null },
+      },
+    });
     const user = userEvent.setup();
     render(<App />);
     await user.click(screen.getByText("SQLite"));
@@ -50,16 +65,14 @@ describe("App", () => {
     const firstEditor = getEditor();
     act(() => firstEditor.dispatch({ changes: { from: 0, to: firstEditor.state.doc.length, insert: "select 'first'" } }));
     await user.click(screen.getByRole("button", { name: "Run" }));
+    expect(startSql).toHaveBeenCalledWith("First", "select 'first'");
     act(() => firstEditor.dispatch({ selection: { anchor: 0, head: 6 } }));
     await user.click(screen.getByRole("button", { name: "Open..." }));
     await user.click(screen.getByRole("button", { name: "Second", exact: true }));
     const secondEditor = getEditor();
     act(() => secondEditor.dispatch({ changes: { from: 0, to: secondEditor.state.doc.length, insert: "select 'second'" } }));
-    finish({
-      columns: [{ name: "answer", valueType: "text", databaseType: null }],
-      rows: [[{ type: "text", value: "first result" }]],
-      metadata: { rowCount: 1, elapsedMs: null, operationId: null, notice: null },
-    });
+    finish({ id: "operation", state: "completed", resultId: "result", elapsedMs: 3,
+      fetchedRows: 1, affectedRows: null, message: null });
     expect(screen.queryByRole("cell", { name: "first result" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "First", exact: true }));
     expect(getEditor().state.doc.toString()).toBe("select 'first'");

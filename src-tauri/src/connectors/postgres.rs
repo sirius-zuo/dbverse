@@ -55,11 +55,34 @@ fn connection_config<'a>(
 pub(crate) struct PostgresDriver {
     task: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
     _route: Option<RouteLease>,
+    tls: Option<rustls::ClientConfig>,
 }
 
 impl Drop for PostgresDriver {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PostgresCancel {
+    token: tokio_postgres::CancelToken,
+    tls: Option<rustls::ClientConfig>,
+}
+
+impl PostgresDriver {
+    pub(crate) fn cancel_handle(&self, client: &Client) -> PostgresCancel {
+        PostgresCancel { token: client.cancel_token(), tls: self.tls.clone() }
+    }
+}
+
+impl PostgresCancel {
+    pub(crate) async fn send(&self) -> Result<(), tokio_postgres::Error> {
+        if let Some(tls) = self.tls.clone() {
+            self.token.cancel_query(tokio_postgres_rustls::MakeRustlsConnect::new(tls)).await
+        } else {
+            self.token.cancel_query(tokio_postgres::NoTls).await
+        }
     }
 }
 
@@ -78,17 +101,19 @@ pub(crate) async fn open_postgres(
     };
     let endpoint = lease.as_ref().map(|lease| &lease.endpoint).or(endpoint);
     let (config, mode, ca_path) = connection_config(profile, password, endpoint)?;
-    let (client, task) = if mode == PostgresSslMode::Disable {
-        let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
+    let tls = if mode == PostgresSslMode::Disable {
+        None
+    } else {
+        Some(tls_client(mode == PostgresSslMode::VerifyFull, ca_path)?)
+    };
+    let (client, task) = if let Some(tls) = tls.clone() {
+        let (client, connection) = config.connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls)).await?;
         (client, tokio::spawn(connection))
     } else {
-        let tls = tls_client(mode == PostgresSslMode::VerifyFull, ca_path)?;
-        let (client, connection) = config
-            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
-            .await?;
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
         (client, tokio::spawn(connection))
     };
-    Ok((client, PostgresDriver { task, _route: lease }))
+    Ok((client, PostgresDriver { task, _route: lease, tls }))
 }
 
 #[derive(Debug)]
@@ -228,30 +253,9 @@ pub(crate) async fn execute_postgres_query_with_params(
     parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
 ) -> Result<ResultSet, tokio_postgres::Error> {
     let statement = client.prepare(sql).await?;
-    let columns = statement
-        .columns()
-        .iter()
-        .map(|column| ResultColumn {
-            name: column.name().to_string(),
-            value_type: ValueType::DatabaseSpecific,
-            database_type: Some(column.type_().name().to_string()),
-        })
-        .collect();
+    let columns = postgres_columns(&statement);
     let rows = client.query(&statement, parameters).await?;
-
-    let values: Vec<Vec<Value>> = rows
-        .iter()
-        .map(|row| {
-            (0..row.len())
-                .map(|index| match decode_pg_cell(row, index) {
-                    Ok(value) => value,
-                    Err(DecodeError::Unsupported(name)) => Value::Unsupported(name),
-                    Err(DecodeError::Invalid(name)) => Value::Undecodable(name),
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-
+    let values: Vec<Vec<Value>> = rows.iter().map(postgres_row).collect();
     Ok(ResultSet {
         columns,
         metadata: ResultMetadata {
@@ -262,6 +266,22 @@ pub(crate) async fn execute_postgres_query_with_params(
         },
         rows: values,
     })
+}
+
+pub(crate) fn postgres_columns(statement: &tokio_postgres::Statement) -> Vec<ResultColumn> {
+    statement.columns().iter().map(|column| ResultColumn {
+        name: column.name().to_string(),
+        value_type: ValueType::DatabaseSpecific,
+        database_type: Some(column.type_().name().to_string()),
+    }).collect()
+}
+
+pub(crate) fn postgres_row(row: &tokio_postgres::Row) -> Vec<Value> {
+    (0..row.len()).map(|index| match decode_pg_cell(row, index) {
+        Ok(value) => value,
+        Err(DecodeError::Unsupported(name)) => Value::Unsupported(name),
+        Err(DecodeError::Invalid(name)) => Value::Undecodable(name),
+    }).collect()
 }
 
 #[cfg(test)]

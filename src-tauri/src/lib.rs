@@ -6,6 +6,8 @@ pub mod errors;
 pub mod neo4j_model;
 pub mod profiles;
 mod query_library;
+mod operation;
+mod session;
 pub mod query_safety;
 pub mod redis_model;
 pub mod result_model;
@@ -172,6 +174,68 @@ fn catalog_error(error: impl std::fmt::Display) -> AppRuntimeError {
 #[tauri::command]
 fn configure_ssh_session(profile_id: uuid::Uuid, password: Option<String>) {
     transport::update_ssh_secret(profile_id, password);
+}
+
+fn session_error(error: impl std::fmt::Display) -> AppRuntimeError {
+    AppRuntimeError::User(AppError::query_failed("SQL session operation failed.", error))
+}
+
+#[tauri::command]
+async fn open_session(
+    store: tauri::State<'_, session::SessionStore>,
+    profile: domain::ConnectionProfile,
+    tab_id: uuid::Uuid,
+    password: Option<String>,
+) -> Result<uuid::Uuid, AppRuntimeError> {
+    store.open(&profile, tab_id, password.as_deref()).await.map_err(session_error)
+}
+
+#[tauri::command]
+fn start_sql(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    sql: String,
+) -> Result<uuid::Uuid, AppRuntimeError> {
+    store.start(session, sql).map_err(session_error)
+}
+
+#[tauri::command]
+fn poll_operation(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    operation: uuid::Uuid,
+) -> Result<operation::OperationStatus, AppRuntimeError> {
+    store.poll(session, operation).map_err(session_error)
+}
+
+#[tauri::command]
+async fn read_page(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    result: uuid::Uuid,
+    start: usize,
+    limit: usize,
+) -> Result<operation::ResultPage, AppRuntimeError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.read_page(session, result, start, limit))
+        .await.map_err(session_error)?.map_err(session_error)
+}
+
+#[tauri::command]
+async fn stop_operation(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    operation: uuid::Uuid,
+) -> Result<(), AppRuntimeError> {
+    store.stop(session, operation).await.map_err(session_error)
+}
+
+#[tauri::command]
+async fn close_session(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+) -> Result<(), AppRuntimeError> {
+    store.close(session).await.map_err(session_error)
 }
 
 async fn with_query_library<T: Send + 'static>(
@@ -608,6 +672,7 @@ async fn neo4j_list_relationship_types(
 
 pub fn run() {
     tauri::Builder::default()
+        .manage(session::SessionStore::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
             classify_statement,
@@ -627,6 +692,12 @@ pub fn run() {
             sqlite_get_total_rows,
             postgres_execute_query,
             configure_ssh_session,
+            open_session,
+            start_sql,
+            poll_operation,
+            read_page,
+            stop_operation,
+            close_session,
             query_library,
             record_executed_query,
             save_named_query,

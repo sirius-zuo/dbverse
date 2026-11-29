@@ -94,6 +94,7 @@ export function WorkspaceArea({
           <div key={tab.id} hidden={tab.id !== activeTabId} className="workspace-panel">
             <WorkspaceRouter
               profile={tab.profile}
+              tabId={tab.id}
               sessionPassword={tab.sessionPassword}
               selectedTable={selection?.table ?? null}
               selectedDataset={selection?.dataset ?? null}

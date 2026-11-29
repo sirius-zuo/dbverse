@@ -7,6 +7,7 @@ import { Neo4jWorkspace } from "../workspaces/neo4j/Neo4jWorkspace";
 
 interface WorkspaceRouterProps {
   profile: ConnectionProfile | null;
+  tabId?: string;
   sessionPassword?: string;
   selectedTable: TableSelection | null;
   selectedDataset: DatasetSelection | null;
@@ -15,7 +16,7 @@ interface WorkspaceRouterProps {
   onTablePreviewClose(): void;
 }
 
-export function WorkspaceRouter({ profile, sessionPassword, selectedTable, selectedDataset, selectedRedisKey, selectedNeo4jQuery, onTablePreviewClose }: WorkspaceRouterProps) {
+export function WorkspaceRouter({ profile, tabId, sessionPassword, selectedTable, selectedDataset, selectedRedisKey, selectedNeo4jQuery, onTablePreviewClose }: WorkspaceRouterProps) {
   if (!profile) {
     return (
       <section className="workspace-empty">
@@ -33,6 +34,7 @@ export function WorkspaceRouter({ profile, sessionPassword, selectedTable, selec
     return (
       <SQLiteWorkspace
         profile={profile}
+        tabId={tabId}
         selectedTable={tableSelection}
         onTablePreviewClose={onTablePreviewClose}
       />
@@ -47,6 +49,7 @@ export function WorkspaceRouter({ profile, sessionPassword, selectedTable, selec
     return (
       <PostgresWorkspace
         profile={profile}
+        tabId={tabId}
         initialPassword={sessionPassword}
         selectedTable={pgTableSelection}
         onTablePreviewClose={onTablePreviewClose}
