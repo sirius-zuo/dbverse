@@ -7,6 +7,9 @@ interface Props {
 const DB_TYPES: { kind: DatabaseKind; label: string; description: string; icon: string }[] = [
   { kind: "sqlite",     label: "SQLite",     description: "file-based\nembedded",        icon: "◈" },
   { kind: "postgresql", label: "PostgreSQL", description: "client/server\nrelational",   icon: "◉" },
+  { kind: "mysql",      label: "MySQL",      description: "client/server\nrelational",   icon: "◉" },
+  { kind: "mariadb",    label: "MariaDB",    description: "client/server\nrelational",   icon: "◉" },
+  { kind: "sqlserver",  label: "SQL Server", description: "client/server\nrelational",   icon: "◉" },
   { kind: "lancedb",    label: "LanceDB",    description: "vector\nembeddings",          icon: "◎" },
   { kind: "redis",      label: "Redis",      description: "in-memory\nkey-value",        icon: "◐" },
   { kind: "neo4j",      label: "Neo4j",      description: "graph\nnodes & edges",        icon: "⬡" },

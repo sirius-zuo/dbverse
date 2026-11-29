@@ -9,6 +9,9 @@ pub enum DatabaseKind {
     Lancedb,
     Redis,
     Neo4j,
+    Mysql,
+    Mariadb,
+    Sqlserver,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +23,23 @@ pub struct ConnectionProfile {
     pub config: ConnectionConfig,
     pub secret_refs: Vec<SecretRef>,
     pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsConfig {
+    pub root_certificate: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +62,8 @@ pub enum ConnectionConfig {
         username: String,
         #[serde(rename = "sslMode")]
         ssl_mode: PostgresSslMode,
+        #[serde(rename = "tlsRootCertificate", default, skip_serializing_if = "Option::is_none")]
+        tls_root_certificate: Option<String>,
     },
     Lancedb { path: String },
     Redis {
@@ -51,6 +73,8 @@ pub enum ConnectionConfig {
         db: u8,
         #[serde(rename = "keySeparator")]
         key_separator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
     },
     Neo4j {
         host: String,
@@ -58,6 +82,30 @@ pub enum ConnectionConfig {
         scheme: Neo4jScheme,
         username: String,
         database: String,
+    },
+    Mysql {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
+    },
+    Mariadb {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
+    },
+    Sqlserver {
+        host: String,
+        port: u16,
+        database: String,
+        username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<TlsConfig>,
     },
 }
 
@@ -67,6 +115,7 @@ pub enum PostgresSslMode {
     Disable,
     Prefer,
     Require,
+    VerifyFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +209,7 @@ mod tests {
             database: "app".to_string(),
             username: "admin".to_string(),
             ssl_mode: PostgresSslMode::Prefer,
+            tls_root_certificate: None,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"sslMode\""), "expected camelCase sslMode, got: {json}");
@@ -184,6 +234,7 @@ mod tests {
             username: None,
             db: 0,
             key_separator: ":".to_string(),
+            tls: None,
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"kind\":\"redis\""), "expected kind:redis, got: {json}");

@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema, ResultValue } from "../api/types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema, RedisKeyType } from "../api/types";
 import {
   sqliteListTables,
   sqliteListViews,
@@ -7,7 +7,9 @@ import {
   sqliteGetTableSchema,
 } from "../api/browse";
 import { listLanceDbDatasets, queryLanceDbDataset } from "../api/lancedb";
-import { postgresExecuteQuery } from "../api/postgres";
+import { listCatalog, objectKey, type ObjectRef } from "../api/catalog";
+import { extractApiError } from "../api/errors";
+import { remoteSqlKind } from "../api/databaseKinds";
 import { redisScanKeys } from "../api/redis";
 import { neo4jListLabels, neo4jListRelationshipTypes } from "../api/neo4j";
 
@@ -52,18 +54,6 @@ interface TreeGroup {
   items: Array<{ id: string; name: string }>;
 }
 
-interface PgEntry {
-  id: string;
-  name: string;
-  kind: "table" | "view";
-}
-
-function cellText(cell: ResultValue | undefined): string {
-  if (!cell || cell.type === "null") return "";
-  if ("value" in cell && typeof cell.value === "string") return cell.value;
-  return "";
-}
-
 function loadNeo4jGroup(
   fetcher: () => Promise<string[]>,
   setItems: (items: string[]) => void,
@@ -88,17 +78,6 @@ function loadNeo4jGroup(
     .finally(() => { if (!isCancelled()) setLoading(false); });
 }
 
-function extractPgError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null) {
-    const e = error as Record<string, unknown>;
-    const msg = typeof e.message === "string" ? e.message : "Failed to load tables";
-    const details = typeof e.technicalDetails === "string" ? `: ${e.technicalDetails}` : "";
-    return `${msg}${details}`;
-  }
-  return "Failed to load PostgreSQL tables";
-}
-
 export function SidebarTree({
   profile,
   sessionPassword,
@@ -114,7 +93,7 @@ export function SidebarTree({
   const [datasets, setDatasets] = useState<Array<{ id: string; name: string }>>([]);
   const [datasetsLoading, setDatasetsLoading] = useState(true);
   const [datasetsError, setDatasetsError] = useState<string | null>(null);
-  const [pgEntries, setPgEntries] = useState<PgEntry[]>([]);
+  const [pgEntries, setPgEntries] = useState<ObjectRef[]>([]);
   const [pgLoading, setPgLoading] = useState(true);
   const [pgError, setPgError] = useState<string | null>(null);
 
@@ -122,7 +101,7 @@ export function SidebarTree({
     profile.config.kind === "sqlite" ? profile.config.path : "";
   const lancedbPath =
     profile.config.kind === "lancedb" ? profile.config.path : "";
-  const isPg = profile.config.kind === "postgresql";
+  const isPg = profile.config.kind === "postgresql" || remoteSqlKind(profile.config.kind);
   const isRedis = profile.config.kind === "redis";
   const redisSeparator = profile.config.kind === "redis" ? profile.config.keySeparator : ":";
   const [redisTree, setRedisTree] = useState<NamespaceNode | null>(null);
@@ -130,6 +109,9 @@ export function SidebarTree({
   const [redisError, setRedisError] = useState<string | null>(null);
   const [redisNextCursor, setRedisNextCursor] = useState<number>(0);
   const [redisLoadingMore, setRedisLoadingMore] = useState(false);
+  const [redisPattern, setRedisPattern] = useState("*");
+  const [redisType, setRedisType] = useState<RedisKeyType | "">("");
+  const redisScanGeneration = useRef(0);
   const isNeo4j = profile.config.kind === "neo4j";
   const [neo4jLabels, setNeo4jLabels] = useState<string[]>([]);
   const [neo4jLabelsLoading, setNeo4jLabelsLoading] = useState(true);
@@ -233,16 +215,9 @@ export function SidebarTree({
     return () => { cancelled = true; };
   }, [lancedbPath]);
 
-  // Load PostgreSQL tables and views
+  const [objectSearch, setObjectSearch] = useState("");
   useEffect(() => {
     if (!isPg) {
-      setPgEntries([]);
-      setPgLoading(false);
-      setPgError(null);
-      return;
-    }
-    if (sessionPassword === undefined) {
-      // Saved connection opened without a session password — can't browse yet
       setPgEntries([]);
       setPgLoading(false);
       setPgError(null);
@@ -251,68 +226,39 @@ export function SidebarTree({
     let cancelled = false;
     setPgLoading(true);
     setPgError(null);
-    postgresExecuteQuery(
-      profile,
-      sessionPassword || null,
-      "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
-    )
-      .then((result) => {
-        if (cancelled) return;
-        const entries: PgEntry[] = result.rows
-          .map((row) => {
-            const name = cellText(row[0]);
-            const kind = cellText(row[1]) === "VIEW" ? "view" as const : "table" as const;
-            return name ? { id: `${kind}:${name}`, name, kind } : null;
-          })
-          .filter((e): e is PgEntry => e !== null);
-        setPgEntries(entries);
-      })
-      .catch((err) => {
-        if (!cancelled) setPgError(extractPgError(err));
-      })
-      .finally(() => {
-        if (!cancelled) setPgLoading(false);
-      });
+    listCatalog(profile, sessionPassword ?? null)
+      .then((entries) => { if (!cancelled) setPgEntries(entries); })
+      .catch((error) => { if (!cancelled) setPgError(extractApiError(error, "Failed to load database objects")); })
+      .finally(() => { if (!cancelled) setPgLoading(false); });
     return () => { cancelled = true; };
-  // Re-run when profile or session password changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPg, profile.id, sessionPassword]);
+  }, [isPg, profile, sessionPassword]);
 
   // Load Redis keys
   useEffect(() => {
-    if (!isRedis) {
-      setRedisTree(null);
-      setRedisLoading(false);
-      setRedisError(null);
-      return;
-    }
-    if (sessionPassword === undefined) {
-      setRedisTree(null);
-      setRedisLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setRedisLoading(true);
+    const generation = ++redisScanGeneration.current;
+    setRedisTree(null);
+    setRedisNextCursor(0);
+    setRedisLoadingMore(false);
     setRedisError(null);
-    redisScanKeys(profile, sessionPassword || null, "*", 0, 200)
+    if (!isRedis || sessionPassword === undefined) {
+      setRedisLoading(false);
+      return;
+    }
+    setRedisLoading(true);
+    redisScanKeys(profile, sessionPassword || null, redisPattern || "*", 0, 200, redisType || null)
       .then((result) => {
-        if (cancelled) return;
+        if (generation !== redisScanGeneration.current) return;
         setRedisTree(parseRedisKeys(result.keys, redisSeparator));
         setRedisNextCursor(result.nextCursor);
         setRedisLoading(false);
       })
       .catch((err) => {
-        if (cancelled) return;
-        setRedisError(
-          typeof err === "object" && err !== null && "message" in err
-            ? String((err as Record<string, unknown>).message)
-            : "Failed to load Redis keys"
-        );
+        if (generation !== redisScanGeneration.current) return;
+        setRedisError(extractApiError(err, "Failed to load Redis keys"));
         setRedisLoading(false);
       });
-    return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRedis, profile.id, sessionPassword]);
+    return () => { redisScanGeneration.current++; };
+  }, [isRedis, profile, redisPattern, redisSeparator, redisType, sessionPassword]);
 
   // Load Neo4j labels and relationship types independently, so a failure in
   // one does not block the other (each tracks its own loading/error state).
@@ -354,8 +300,7 @@ export function SidebarTree({
   if (
     (sqlitePath && sqliteLoading) ||
     (lancedbPath && datasetsLoading) ||
-    (isPg && pgLoading) ||
-    (isRedis && redisLoading)
+    (isPg && pgLoading)
   ) {
     return <div className="sidebar-tree-loading">Loading...</div>;
   }
@@ -363,15 +308,32 @@ export function SidebarTree({
   if (sqliteError) return <div className="sidebar-tree-error">{sqliteError}</div>;
   if (datasetsError) return <div className="sidebar-tree-error">{datasetsError}</div>;
   if (isPg && pgError) return <div className="sidebar-tree-error">{pgError}</div>;
-  if (isRedis && redisError) return <div className="sidebar-tree-error">{redisError}</div>;
 
-  const pgTables = pgEntries.filter((e) => e.kind === "table");
-  const pgViews = pgEntries.filter((e) => e.kind === "view");
+  const search = objectSearch.trim().toLocaleLowerCase();
+  const matchesSearch = (name: string) => name.toLocaleLowerCase().includes(search);
+  const sqliteMatches = sqliteGroups.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => matchesSearch(item.name)),
+  })).filter((group) => group.items.length > 0);
+  const pgSchemas = new Map<string, ObjectRef[]>();
+  for (const entry of pgEntries) {
+    if (entry.kind === "schema" && matchesSearch(entry.name)) {
+      if (!pgSchemas.has(entry.name)) pgSchemas.set(entry.name, []);
+    } else if (entry.schema && matchesSearch(`${entry.schema}.${entry.name}`)) {
+      const entries = pgSchemas.get(entry.schema) ?? [];
+      entries.push(entry);
+      pgSchemas.set(entry.schema, entries);
+    }
+  }
 
   return (
     <div className="sidebar-tree">
+      {(sqlitePath || isPg) && (
+        <input type="search" className="tree-search" aria-label="Search database objects"
+          placeholder="Search objects" value={objectSearch} onChange={(event) => setObjectSearch(event.target.value)} />
+      )}
       {/* SQLite groups */}
-      {sqliteGroups.map((group) => (
+      {sqliteMatches.map((group) => (
         <TreeGroupItem
           key={group.type}
           group={group}
@@ -391,29 +353,37 @@ export function SidebarTree({
         />
       )}
 
-      {/* PostgreSQL tables */}
-      {isPg && pgTables.length > 0 && (
-        <PgEntryGroup
-          label={`Tables (${pgTables.length})`}
-          entries={pgTables}
-          selectedTable={selectedTable}
-          onEntrySelect={(entry) =>
-            onTableSelect(entry.id, { name: entry.name, columns: [], indexes: [], rowCount: 0 })
-          }
+      {isPg && Array.from(pgSchemas, ([schema, entries]) => (
+        <PgEntryGroup key={schema} label={schema} entries={entries} selectedTable={selectedTable}
+          onEntrySelect={(entry) => onTableSelect(objectKey(entry), {
+            name: entry.name, columns: [], indexes: [], rowCount: 0, object: entry,
+          })}
         />
-      )}
-      {isPg && pgViews.length > 0 && (
-        <PgEntryGroup
-          label={`Views (${pgViews.length})`}
-          entries={pgViews}
-          selectedTable={selectedTable}
-          onEntrySelect={(entry) =>
-            onTableSelect(entry.id, { name: entry.name, columns: [], indexes: [], rowCount: 0 })
-          }
-        />
-      )}
+      ))}
 
       {/* Redis namespace tree */}
+      {isRedis && sessionPassword !== undefined && (
+        <div className="redis-key-filters">
+          <label>Key pattern <input value={redisPattern} onChange={(event) => {
+            redisScanGeneration.current++;
+            setRedisPattern(event.target.value);
+          }} /></label>
+          <label>Key type <select aria-label="Key type" value={redisType} onChange={(event) => {
+            redisScanGeneration.current++;
+            setRedisType(event.target.value as RedisKeyType | "");
+          }}>
+            <option value="">All types</option>
+            <option value="string">String</option>
+            <option value="hash">Hash</option>
+            <option value="list">List</option>
+            <option value="set">Set</option>
+            <option value="zSet">Sorted set</option>
+            <option value="stream">Stream</option>
+          </select></label>
+        </div>
+      )}
+      {isRedis && redisLoading && <div className="sidebar-tree-loading">Loading...</div>}
+      {isRedis && redisError && <div className="sidebar-tree-error">{redisError}</div>}
       {isRedis && redisTree && redisTree.children.size > 0 && (
         <RedisNamespaceGroup
           node={redisTree}
@@ -426,25 +396,31 @@ export function SidebarTree({
           className="tree-load-more"
           disabled={redisLoadingMore}
           onClick={async () => {
+            const generation = redisScanGeneration.current;
             setRedisLoadingMore(true);
             try {
-              const result = await redisScanKeys(profile, sessionPassword || null, "*", redisNextCursor, 200);
+              const result = await redisScanKeys(
+                profile, sessionPassword || null, redisPattern || "*", redisNextCursor, 200, redisType || null,
+              );
+              if (generation !== redisScanGeneration.current) return;
               setRedisTree((prev) => {
                 const allKeys = collectKeys(prev ?? { label: "", fullKey: null, children: new Map() });
                 return parseRedisKeys([...allKeys, ...result.keys], redisSeparator);
               });
               setRedisNextCursor(result.nextCursor);
-            } catch {
-              // silently ignore load-more errors
+            } catch (error) {
+              if (generation === redisScanGeneration.current) {
+                setRedisError(extractApiError(error, "Failed to load more keys"));
+              }
             } finally {
-              setRedisLoadingMore(false);
+              if (generation === redisScanGeneration.current) setRedisLoadingMore(false);
             }
           }}
         >
           {redisLoadingMore ? "Loading…" : "Load more keys"}
         </button>
       )}
-      {isRedis && (!redisTree || redisTree.children.size === 0) && (
+      {isRedis && !redisLoading && !redisError && redisNextCursor === 0 && (!redisTree || redisTree.children.size === 0) && (
         <div className="sidebar-tree-empty">
           {sessionPassword === undefined ? "Open connection to browse keys" : "No keys found"}
         </div>
@@ -511,19 +487,19 @@ function PgEntryGroup({
   onEntrySelect,
 }: {
   label: string;
-  entries: PgEntry[];
+  entries: ObjectRef[];
   selectedTable: string | null;
-  onEntrySelect(entry: PgEntry): void;
+  onEntrySelect(entry: ObjectRef): void;
 }) {
   return (
     <CollapsibleTreeGroup label={label}>
       {entries.map((entry) => (
         <button
-          key={entry.id}
-          className={`tree-item ${selectedTable === entry.id ? "tree-item-active" : ""}`}
+          key={objectKey(entry)}
+          className={`tree-item ${selectedTable === objectKey(entry) ? "tree-item-active" : ""}`}
           onClick={() => onEntrySelect(entry)}
         >
-          {entry.name}
+          {entry.name}{entry.identity === null ? "" : `(${entry.identity})`}
         </button>
       ))}
     </CollapsibleTreeGroup>

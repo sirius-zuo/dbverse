@@ -34,6 +34,14 @@ impl SqliteConnector {
     }
 
     pub fn execute_sqlite_query(connection: &Connection, sql: &str) -> rusqlite::Result<ResultSet> {
+        Self::execute_sqlite_query_with_params(connection, sql, &[])
+    }
+
+    pub(crate) fn execute_sqlite_query_with_params(
+        connection: &Connection,
+        sql: &str,
+        parameters: &[rusqlite::types::Value],
+    ) -> rusqlite::Result<ResultSet> {
         let mut statement = connection.prepare(sql)?;
         let column_names: Vec<String> =
             statement.column_names().iter().map(|name| name.to_string()).collect();
@@ -46,24 +54,9 @@ impl SqliteConnector {
             })
             .collect::<Vec<_>>();
 
-        let rows_iter = statement.query_map([], |row| {
-            let mut values = Vec::with_capacity(column_names.len());
-            for index in 0..column_names.len() {
-                let value_ref = row.get_ref(index)?;
-                let value = match value_ref {
-                    rusqlite::types::ValueRef::Null => Value::Null,
-                    rusqlite::types::ValueRef::Integer(value) => Value::Integer(value),
-                    rusqlite::types::ValueRef::Real(value) => Value::Float(value),
-                    rusqlite::types::ValueRef::Text(value) => {
-                        Value::Text(String::from_utf8_lossy(value).to_string())
-                    }
-                    rusqlite::types::ValueRef::Blob(value) => Value::Binary(value.to_vec()),
-                };
-                values.push(value);
-            }
-            Ok(values)
+        let rows_iter = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
+            Self::read_row(row, column_names.len())
         })?;
-
         let rows: rusqlite::Result<Vec<Vec<Value>>> = rows_iter.collect();
         let rows = rows?;
         Ok(ResultSet {
@@ -76,6 +69,20 @@ impl SqliteConnector {
             },
             rows,
         })
+    }
+
+    pub(crate) fn read_row(row: &rusqlite::Row<'_>, columns: usize) -> rusqlite::Result<Vec<Value>> {
+        (0..columns).map(|index| {
+            use rusqlite::types::ValueRef;
+            Ok(match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(value) => Value::integer(value),
+                ValueRef::Real(value) if value.is_finite() => Value::Float(value),
+                ValueRef::Real(value) => Value::DatabaseSpecific(value.to_string()),
+                ValueRef::Text(value) => Value::Text(String::from_utf8_lossy(value).into_owned()),
+                ValueRef::Blob(value) => Value::Binary(value.to_vec()),
+            })
+        }).collect()
     }
 
     pub fn preview_sqlite_entity(connection: &Connection, entity_name: &str) -> rusqlite::Result<ResultSet> {

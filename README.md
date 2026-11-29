@@ -1,13 +1,13 @@
 # dbverse
 
-A fast, cross-platform desktop database explorer built with Rust and Tauri. Connect to SQLite, PostgreSQL, LanceDB (vector embeddings), and Redis from a single unified interface.
+A cross-platform desktop database explorer built with Rust and Tauri. Connect to SQLite, PostgreSQL, MySQL, MariaDB, SQL Server, LanceDB, Redis, and Neo4j from one interface.
 
 ## Features
 
-- **Multi-database support** — SQLite (file-based), PostgreSQL (server-based), LanceDB (vector search), and Redis (in-memory key-value)
+- **Multi-database support** — SQLite, PostgreSQL, MySQL, MariaDB, SQL Server, LanceDB, Redis, and Neo4j
 - **SQL safety guards** — Automatic statement classification (read-only, mutating, ambiguous) before execution
 - **Vector search** — Embed natural language queries with OpenAI and search LanceDB with nearest-neighbor indexing
-- **Redis browser** — Namespace tree sidebar, key preview for all data types (string, hash, list, set, zset, stream), TTL display, and command editor
+- **Redis browser** — Key pattern and type search, type-specific value editors, expiry controls, and command editor
 - **Table browsing** — Paginated data preview with sort, column filter, and global search for SQLite tables
 - **Connection profiles** — Save and manage database connections locally with JSON persistence
 - **Cross-platform** — macOS, Windows, and Linux via Tauri
@@ -19,7 +19,7 @@ A fast, cross-platform desktop database explorer built with Rust and Tauri. Conn
 |-------|-----------|
 | **Backend** | Rust, Tauri 2, tokio, serde, thiserror, async-trait |
 | **Frontend** | React 18, TypeScript 5, Vite 5, Vitest |
-| **Databases** | SQLite (rusqlite), PostgreSQL (tokio-postgres), LanceDB (lancedb SDK), Redis (redis 0.27) |
+| **Databases** | SQLite (rusqlite), PostgreSQL (tokio-postgres), MySQL and MariaDB (mysql_async), SQL Server (Tiberius), LanceDB (lancedb), Redis (redis), Neo4j (neo4rs) |
 
 ## Getting Started
 
@@ -133,10 +133,32 @@ cargo test                 # Rust unit tests only
 
 | Database | Connector | Features |
 |----------|-----------|----------|
-| **SQLite** | `rusqlite` | Query execution, schema discovery, paginated table/view browsing with sort and filter |
-| **PostgreSQL** | `tokio-postgres` | Async query execution, schema discovery, SSL support |
-| **LanceDB** | `lancedb` | Vector search with nearest-neighbor, OpenAI embedding integration, dataset browser |
-| **Redis** | `redis 0.27` | Key browser with namespace tree, all data types (string/hash/list/set/zset/stream), TTL, command editor |
+| **SQLite** | `rusqlite` | Query execution, paginated table and view browsing with sort and filter, table definitions, triggers, and foreign-key navigation |
+| **PostgreSQL** | `tokio-postgres` | Schema-qualified browsing, sortable and filterable previews, definitions and foreign-key navigation, verified TLS, exact numeric results and estimated execution plans |
+| **MySQL** | `mysql_async` | Schema-qualified browsing, SQL sessions, query cancellation, manual transactions, and data editing and CSV import on InnoDB tables |
+| **MariaDB** | `mysql_async` | Dedicated profiles, database browsing, SQL sessions, query cancellation, manual transactions, and data editing and CSV import on InnoDB tables |
+| **SQL Server** | `tiberius-ng` | SQL authentication, schema-qualified browsing, SQL sessions, query cancellation, manual transactions, exact decimals, and editing and import with generated identity handling |
+| **LanceDB** | `lancedb` | Paginated dataset browsing, field and index metadata, full record and vector inspection, scalar filters, and nearest-neighbor search on the selected vector field |
+| **Redis** | `redis 0.27` | Namespace tree with pattern and type filters, typed editors for strings, hashes, lists, sets, sorted sets and streams, and separate expiry controls |
+| **Neo4j** | `neo4rs` | Cypher editor, table and graph results, node and relationship inspector, and paged neighbor expansion |
+
+For PostgreSQL, select **Require TLS and verify server identity** to verify the hostname and certificate. Enter a CA certificate path to trust a private CA, or leave it blank to use system trust roots.
+
+New profile catalogs are saved in the application data directory. If you run DBVerse from a directory with an existing `.dbverse/profiles.json`, it continues to use that file until an application-data catalog exists. Connection passwords stay out of the profile catalog.
+
+Redis, MySQL, MariaDB, and SQL Server also offer verified TLS with an optional CA file. For an SSH bastion, enable **Use SSH tunnel** and enter the bastion host, port, username and its trusted SHA256 host-key fingerprint. Enter the SSH password separately from the database password when opening the profile. The database host is resolved from the bastion and remains the identity checked by verified TLS. SQL Server uses SQL authentication.
+
+The vendored Tiberius-ng 0.13.1 source includes its MIT and Apache licenses. Its cancellation drain reads across TDS message boundaries and distinguishes a completed request from a Stop acknowledgement. The vendored neo4rs 0.8.0 source includes its MIT license and exposes Bolt projection order for paged Cypher table results, including queries that return zero rows.
+
+SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you switch tabs. Open **History and saved queries** to search execution history or save a named query. In SQL editors, **Run** or Ctrl/Cmd+Enter executes the selection or the statement at the cursor. Completion uses the connected database's visible catalog.
+
+SQLite, PostgreSQL, MySQL, MariaDB, and SQL Server use one SQL session per open tab. Use **Stop** to request database-side cancellation or **More** to read the next page of the original query result. The result status shows elapsed time and the number of rows fetched or affected.
+
+Open a writable table preview to stage and review inserts, updates, or deletes. Updates and deletes require a declared primary or non-null unique key. In manual mode, applied changes remain pending until you commit. Use **Import CSV** to preview a file, map fields, and confirm an import in a separate transaction.
+
+Choose **Manual** transaction mode to run successive statements in one transaction. Use **Commit** or **Roll Back** when ready. Closing a tab with a pending transaction offers both actions and the option to stay in the tab.
+
+Use the row number to select a row, or Shift-click a second cell to select a range. **Copy selection** includes column headers. **Export results** saves the current page or the full captured result as CSV or JSON. Table previews keep the same captured rows and ordering as you page through or export them.
 
 ## Extending dbverse
 
@@ -149,14 +171,18 @@ Adding a new database requires two things:
 
 dbverse maintains 48+ tests across Rust and TypeScript:
 
-- **48 Rust unit tests** — connectors, profiles, error handling, query safety, embeddings, SQLite schema, Redis URL builder
-- **30+ frontend tests** — type synchronization, workspace routing, SidebarTree, TablePreview, RedisResultView, RedisKeyPreview
+- **Rust tests** — connector contracts, session operations, exact types, paged results, transfers, and profile persistence
+- **Frontend tests** — workspace routing, profile forms, query libraries, catalog previews, table edits, CSV mappings, and engine-specific views
 
 Run all tests at once:
 
 ```bash
 npm run check
 ```
+
+To run the PostgreSQL Phase 1 integration cases, set `DBVERSE_TEST_PG_URL` to a disposable TLS-only PostgreSQL instance with a certificate matching its URL hostname. Set `DBVERSE_TEST_PG_CA` to its private CA PEM file and `DBVERSE_TEST_PG_PLAIN_URL` to a separate disposable PostgreSQL instance with TLS disabled. Then run `cargo test --manifest-path src-tauri/Cargo.toml --lib pg_ -- --include-ignored`.
+
+The additional relational integration cases use `DBVERSE_TEST_MYSQL_URL`, `DBVERSE_TEST_MARIADB_URL`, and `DBVERSE_TEST_SQLSERVER_DSN` for separate disposable servers. Use the same test CA in `DBVERSE_TEST_PG_CA` and supply an SSH fixture host key with `DBVERSE_TEST_SSH_HOST_KEY`. Run `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored relational_contract_ relational_workflows_`.
 
 ## License
 

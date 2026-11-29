@@ -1,78 +1,53 @@
-import { useState, useEffect, useCallback } from "react";
-import type { ConnectionProfile, ResultSet } from "../../api/types";
-import { classifyStatement } from "../../api/tauri";
-import { postgresExecuteQuery } from "../../api/postgres";
-import { ResultGrid } from "../../components/ResultGrid";
-import { PgTablePreview } from "./PgTablePreview";
+import { SqlResultPanel } from "../../components/SqlResultPanel";
+import { useSqlSession } from "../useSqlSession";
+import { SqlEditor, type SqlEditorHandle } from "../../components/SqlEditor";
+import { useSqlCompletion } from "../../components/useSqlCompletion";
+import { QueryLibrary } from "../../components/QueryLibrary";
+import { useRef, useState } from "react";
+import type { ConnectionProfile } from "../../api/types";
+import { CatalogTablePreview } from "../../components/CatalogTablePreview";
+import { objectKey, type ObjectRef } from "../../api/catalog";
+import { explainRead, type PlanNode } from "../../api/session";
+import { extractApiError } from "../../api/errors";
+import { PgExplainView } from "./PgExplainView";
 
 interface PostgresWorkspaceProps {
   profile: ConnectionProfile;
+  tabId?: string;
   initialPassword?: string;
-  selectedTable?: string | null;
+  selectedTable?: ObjectRef | null;
   onTablePreviewClose(): void;
 }
 
-// Tauri rejects with a serialized AppError object, not a JS Error instance.
-function extractError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null) {
-    const e = error as Record<string, unknown>;
-    const message = typeof e.message === "string" ? e.message : "PostgreSQL query failed.";
-    const details = typeof e.technicalDetails === "string" ? e.technicalDetails : null;
-    return details ? `${message}: ${details}` : message;
-  }
-  return "PostgreSQL query failed.";
-}
-
-export function PostgresWorkspace({ profile, initialPassword, selectedTable, onTablePreviewClose }: PostgresWorkspaceProps) {
+export function PostgresWorkspace({ profile, tabId = profile.id, initialPassword, selectedTable, onTablePreviewClose }: PostgresWorkspaceProps) {
+  const editor = useRef<SqlEditorHandle>(null);
+  const completion = useSqlCompletion(profile, initialPassword);
   const [sql, setSql] = useState("select current_database(), current_schema();");
-  const [result, setResult] = useState<ResultSet | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
-  const [connStatus, setConnStatus] = useState<"testing" | "ok" | "error">("testing");
+  const query = useSqlSession(profile, tabId, initialPassword);
+  const [plan, setPlan] = useState<PlanNode | null>(null);
+  const [explainError, setExplainError] = useState<string | null>(null);
+  const [explaining, setExplaining] = useState(false);
+  const connStatus = query.opening ? "testing" : query.session ? "ok" : "error";
+  const statusLabel = query.opening ? "Connecting…" : query.session ? "Connected" : "Connection failed";
 
-  // Test the connection on mount using whatever password was provided.
-  useEffect(() => {
-    postgresExecuteQuery(profile, initialPassword || null, "SELECT 1")
-      .then(() => setConnStatus("ok"))
-      .catch((err) => {
-        setConnStatus("error");
-        setMessage(extractError(err));
-      });
-  // profile and initialPassword are fixed for the lifetime of this workspace instance.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const runQuery = useCallback(async () => {
-    setMessage(null);
-    setRunning(true);
-    try {
-      const classification = await classifyStatement(sql);
-      if (
-        classification.safety === "mutating" ||
-        classification.safety === "ambiguous"
-      ) {
-        const confirmed = window.confirm(
-          `${classification.reason}\n\nRun this PostgreSQL statement anyway?`
-        );
-        if (!confirmed) return;
-      }
-      const res = await postgresExecuteQuery(profile, initialPassword || null, sql);
-      setResult(res);
-      setConnStatus("ok");
-    } catch (error) {
-      setMessage(extractError(error));
-      setConnStatus("error");
-    } finally {
-      setRunning(false);
+  async function explain() {
+    const statement = editor.current?.currentStatement();
+    if (!query.session || explaining || query.working) return;
+    setPlan(null);
+    setExplainError(null);
+    if (!statement) {
+      setExplainError("Select one read query to explain.");
+      return;
     }
-  }, [profile, initialPassword, sql]);
-
-  const statusLabel =
-    connStatus === "testing" ? "Testing…" :
-    connStatus === "ok" ? "Connected" :
-    "Connection failed";
-
+    setExplaining(true);
+    try {
+      setPlan(await explainRead(query.session, statement));
+    } catch (error) {
+      setExplainError(extractApiError(error, "Could not get an estimated plan."));
+    } finally {
+      setExplaining(false);
+    }
+  }
   return (
     <section className="workspace postgres-workspace">
       <header className="workspace-header">
@@ -82,21 +57,24 @@ export function PostgresWorkspace({ profile, initialPassword, selectedTable, onT
         </div>
         <div className="pg-header-actions">
           <span className={`pg-conn-status pg-conn-status-${connStatus}`}>{statusLabel}</span>
-          <button onClick={runQuery} disabled={running}>{running ? "Running…" : "Run"}</button>
+          <button onClick={() => editor.current?.run()} disabled={!query.session || query.working || explaining}>Run</button>
+          <button onClick={() => void explain()} disabled={!query.session || query.working || explaining}>Explain</button>
+          {query.active && query.working && <button onClick={query.stop}>Stop</button>}
         </div>
       </header>
-      <textarea
-        className="query-editor"
-        value={sql}
-        onChange={(event) => setSql(event.target.value)}
-      />
-      {message ? <div className="error-banner">{message}</div> : null}
-      <ResultGrid result={result} />
+      <SqlEditor ref={editor} dialect="postgresql" completion={completion}
+        text={sql} onChange={setSql} onRun={(statement) => { if (!explaining) void query.run(statement); }} />
+      <QueryLibrary profileId={profile.id} draft={sql} onOpen={setSql} />
+      <SqlResultPanel query={query} />
+      {explainError && <p className="error-banner" role="alert">{explainError}</p>}
+      {plan && <PgExplainView plan={plan} />}
       {selectedTable && (
-        <PgTablePreview
+        <CatalogTablePreview
+          key={objectKey(selectedTable)}
           profile={profile}
-          tableName={selectedTable}
+          object={selectedTable}
           password={initialPassword}
+          edits={{ apply: query.applyEdits, phase: query.transaction.phase, enabled: !!query.session }}
           onClose={onTablePreviewClose}
         />
       )}

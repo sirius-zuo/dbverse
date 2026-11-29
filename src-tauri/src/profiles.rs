@@ -1,7 +1,20 @@
 use crate::domain::{ConnectionConfig, ConnectionProfile, DatabaseKind};
 use crate::errors::{AppError, AppErrorCategory, AppRuntimeError};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn catalog_path(data_dir: &Path, working_dir: Option<&Path>) -> PathBuf {
+    let catalog = data_dir.join("profiles.json");
+    if !catalog.exists() {
+        if let Some(legacy) = working_dir
+            .map(|dir| dir.join(".dbverse").join("profiles.json"))
+            .filter(|path| path.is_file())
+        {
+            return legacy;
+        }
+    }
+    catalog
+}
 
 pub fn validate_profile(profile: &ConnectionProfile) -> Result<(), AppRuntimeError> {
     match (&profile.kind, &profile.config) {
@@ -12,7 +25,11 @@ pub fn validate_profile(profile: &ConnectionProfile) -> Result<(), AppRuntimeErr
         }
         (DatabaseKind::Postgresql, ConnectionConfig::Postgresql {
             host, port, database, username, ..
-        }) if !host.trim().is_empty()
+        })
+        | (DatabaseKind::Mysql, ConnectionConfig::Mysql { host, port, database, username, .. })
+        | (DatabaseKind::Mariadb, ConnectionConfig::Mariadb { host, port, database, username, .. })
+        | (DatabaseKind::Sqlserver, ConnectionConfig::Sqlserver { host, port, database, username, .. })
+        if !host.trim().is_empty()
             && *port > 0
             && !database.trim().is_empty()
             && !username.trim().is_empty() =>
@@ -112,6 +129,23 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn uses_app_data_for_new_catalogs_and_keeps_existing_catalogs_accessible() {
+        let temp = tempfile::tempdir().unwrap();
+        let working_dir = temp.path().join("launch");
+        let data_dir = temp.path().join("app-data");
+        let catalog = data_dir.join("profiles.json");
+        let legacy = working_dir.join(".dbverse").join("profiles.json");
+
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), catalog);
+        save_profiles(&legacy, &[]).unwrap();
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), legacy);
+
+        save_profiles(&catalog, &[]).unwrap();
+        assert_eq!(catalog_path(&data_dir, Some(&working_dir)), catalog);
+        assert_eq!(catalog_path(&data_dir, None), catalog);
+    }
+
+    #[test]
     fn accepts_valid_postgres_profile() {
         let profile = ConnectionProfile {
             id: Uuid::new_v4(),
@@ -123,9 +157,11 @@ mod tests {
                 database: "app".to_string(),
                 username: "dbverse".to_string(),
                 ssl_mode: PostgresSslMode::Prefer,
+                tls_root_certificate: None,
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -141,6 +177,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -156,6 +193,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -169,6 +207,7 @@ mod tests {
             config: ConnectionConfig::Sqlite { path: "".to_string() },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -185,9 +224,11 @@ mod tests {
                 database: "app".to_string(),
                 username: "dbverse".to_string(),
                 ssl_mode: PostgresSslMode::Prefer,
+                tls_root_certificate: None,
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }
@@ -212,6 +253,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         let profiles = vec![profile.clone()];
         save_profiles(tmp, &profiles).expect("save should succeed");
@@ -237,6 +279,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_ok());
     }
@@ -256,6 +299,7 @@ mod tests {
             },
             secret_refs: vec![],
             last_used_at: None,
+            ssh: None,
         };
         assert!(validate_profile(&profile).is_err());
     }

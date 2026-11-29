@@ -93,6 +93,35 @@ describe("NewConnectionForm — sqlite", () => {
 });
 
 describe("NewConnectionForm — postgresql", () => {
+  it("keeps the bastion password out of the saved connection profile", async () => {
+    const onConnect = vi.fn();
+    render(<NewConnectionForm kind="postgresql" onConnect={onConnect} onCancel={vi.fn()} />);
+    await userEvent.click(screen.getByLabelText("Use SSH tunnel"));
+    await userEvent.type(screen.getByLabelText("SSH host"), "bastion.example");
+    await userEvent.type(screen.getByLabelText("SSH username"), "operator");
+    await userEvent.type(screen.getByLabelText("SSH host key fingerprint"), "SHA256:".concat("A".repeat(43)));
+    await userEvent.type(screen.getByLabelText("SSH password"), "tunnel secret");
+    await userEvent.type(screen.getByLabelText("Password"), "database secret");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    const [profile, databasePassword, sshPassword] = onConnect.mock.calls[0];
+    expect(profile.ssh).toEqual({
+      host: "bastion.example", port: 22, username: "operator", fingerprint: `SHA256:${"A".repeat(43)}`,
+    });
+    expect(JSON.stringify(profile)).not.toMatch(/(?:tunnel|database) secret/);
+    expect([databasePassword, sshPassword]).toEqual(["database secret", "tunnel secret"]);
+  });
+
+  it("saves a verified TLS profile with its optional trust root", async () => {
+    const onConnect = vi.fn();
+    render(<NewConnectionForm kind="postgresql" onConnect={onConnect} onCancel={vi.fn()} />);
+    await userEvent.selectOptions(screen.getByLabelText("SSL Mode"), "verifyFull");
+    await userEvent.type(screen.getByLabelText("CA certificate path"), "/tmp/db-ca.pem");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    expect(onConnect).toHaveBeenCalledWith(expect.objectContaining({
+      config: expect.objectContaining({ sslMode: "verifyFull", tlsRootCertificate: "/tmp/db-ca.pem" }),
+    }), undefined);
+  });
+
   it("renders host, port, database, username, password, and ssl mode fields", () => {
     render(<NewConnectionForm kind="postgresql" onConnect={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByLabelText("Host")).toBeInTheDocument();
@@ -157,3 +186,25 @@ describe("NewConnectionForm — browse button", () => {
     expect(invokeMock).toHaveBeenCalledWith("select_directory");
   });
 });
+
+it.each([["mysql", 3306, "root"], ["mariadb", 3306, "root"], ["sqlserver", 1433, "sa"]] as const)(
+  "builds a %s profile with verified TLS and a separate password", async (kind, port, username) => {
+    const onConnect = vi.fn();
+    const view = render(<NewConnectionForm kind={kind} onConnect={onConnect} onCancel={vi.fn()} />);
+    expect(screen.getByLabelText("Port")).toHaveValue(port);
+    expect(screen.getByLabelText("Require TLS and verify server identity")).toBeChecked();
+    await userEvent.clear(screen.getByLabelText("Database"));
+    await userEvent.type(screen.getByLabelText("Database"), "fixture");
+    await userEvent.type(screen.getByLabelText("CA certificate path"), "/fixtures/private-ca.pem");
+    await userEvent.type(screen.getByLabelText("Password"), "ephemeral password");
+    await userEvent.click(screen.getByRole("button", { name: /connect/i }));
+    const profile = onConnect.mock.calls[0][0] as ConnectionProfile;
+    expect(profile.config).toEqual({ kind, host: "localhost", port, username, database: "fixture",
+      tls: { rootCertificate: "/fixtures/private-ca.pem" } });
+    expect(onConnect.mock.calls[0][1]).toBe("ephemeral password");
+    view.unmount();
+    render(<NewConnectionForm kind={kind} initialProfile={profile} onConnect={onConnect} onCancel={vi.fn()} />);
+    expect(screen.getByLabelText("CA certificate path")).toHaveValue("/fixtures/private-ca.pem");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+  },
+);

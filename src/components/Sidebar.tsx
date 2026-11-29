@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ConnectionProfile, DatabaseKind, TableSchema, TableSelection, LanceDbDatasetSchema, DatasetSelection } from "../api/types";
 import { TypeDropdown } from "./TypeDropdown";
+import { objectKey } from "../api/catalog";
 import { SidebarTree } from "./SidebarTree";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -131,7 +132,9 @@ export function Sidebar({
             key={activeProfile.id}
             profile={activeProfile}
             sessionPassword={sessionPassword}
-            selectedTable={selectedTable ? `table:${selectedTable.tableName}` : selectedDataset ? `dataset:${selectedDataset.datasetName}` : null}
+            selectedTable={selectedTable?.object ? objectKey(selectedTable.object) :
+              selectedTable ? `table:${selectedTable.tableName}` :
+              selectedDataset ? `dataset:${selectedDataset.datasetName}` : null}
             onTableSelect={(tableId, schema) => onTableSelect(activeProfile, tableId, schema)}
             onDatasetSelect={(datasetId, schema) => onDatasetSelect(activeProfile, datasetId, schema)}
             onRedisKeySelect={(key) => onRedisKeySelect(activeProfile, key)}

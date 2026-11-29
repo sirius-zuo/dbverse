@@ -1,10 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { RedisKeyPreview } from "./RedisKeyPreview";
+import { redisEditKey } from "../../api/redis";
 import type { RedisKeyInfo, ConnectionProfile } from "../../api/types";
 
 vi.mock("../../api/redis", () => ({
   redisGetKey: vi.fn(),
+  redisEditKey: vi.fn(),
 }));
 
 const profile: ConnectionProfile = {
@@ -21,6 +23,31 @@ function makeInfo(value: RedisKeyInfo["value"]): RedisKeyInfo {
 }
 
 describe("RedisKeyPreview", () => {
+  it("confirms destructive changes and refreshes after an accepted delete", async () => {
+    const info: RedisKeyInfo = {
+      key: "test:key", keyType: "hash", ttl: 30,
+      value: { kind: "hashVal", fields: [{ name: "email", value: "a@b.com" }, { name: "id", value: "1" }] },
+    };
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.mocked(redisEditKey).mockResolvedValue({
+      info: { ...info, value: { kind: "hashVal", fields: [{ name: "id", value: "1" }] } },
+      outcome: "1",
+      refreshError: null,
+    });
+    render(<RedisKeyPreview profile={profile} redisKey="test:key" password={null} prefetchedInfo={info} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit value" }));
+    fireEvent.change(screen.getByLabelText("Field"), { target: { value: "email" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete field" }));
+    expect(redisEditKey).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Delete field" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/removed/i);
+    expect(redisEditKey).toHaveBeenCalledWith(profile, null, "test:key", "hash", {
+      kind: "change", change: { kind: "deleteHashField", field: "email" },
+    });
+    expect(screen.queryByText("a@b.com")).not.toBeInTheDocument();
+    confirm.mockRestore();
+  });
+
   it("renders string value", () => {
     const info = makeInfo({ kind: "stringVal", value: "hello world" });
     render(

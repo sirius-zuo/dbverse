@@ -1,11 +1,16 @@
-import { useEffect, useState, useRef } from "react";
-import type { ConnectionProfile, ColumnFilter, SortConfig, TableSchema, ResultValue, ResultSet } from "../api/types";
-import { sqliteGetTablePageSorted, sqliteGetTotalRows } from "../api/browse";
+import { useEffect, useMemo, useState, useRef } from "react";
+import type { ConnectionProfile, ColumnFilter, SortConfig, TableSchema, ResultValue } from "../api/types";
+import { useCapturedPreview } from "./useCapturedPreview";
 import { ResultGrid } from "./ResultGrid";
+import { CatalogTablePreview } from "./CatalogTablePreview";
+import { CatalogDetails, RelatedRowActions } from "./CatalogDetails";
+import { describeCatalogObject, objectKey, type BrowseSpec, type ObjectDetail, type ObjectRef } from "../api/catalog";
+import { TableWriteControls, type TableEditContext } from "./TableWriteControls";
 
 interface TablePreviewProps {
   profile: ConnectionProfile;
   tableSchema: TableSchema;
+  edits?: TableEditContext;
   onClose(): void;
 }
 
@@ -14,22 +19,31 @@ const PAGE_SIZES = [25, 50, 100];
 export function TablePreview({
   profile,
   tableSchema,
+  edits,
   onClose,
 }: TablePreviewProps) {
   const path =
     profile.config.kind === "sqlite" ? profile.config.path : "";
   if (!path) return null;
 
-  const [resultSet, setResultSet] = useState<ResultSet | null>(null);
-  const [totalRows, setTotalRows] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(50);
   const [sort, setSort] = useState<SortConfig | null>(null);
   const [filters, setFilters] = useState<ColumnFilter[]>([]);
   const [globalSearch, setGlobalSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  const [detail, setDetail] = useState<ObjectDetail | null>(null);
+  const object = useMemo<ObjectRef>(() => ({
+    catalog: "main", schema: null, name: tableSchema.name, kind: "table", identity: null,
+  }), [tableSchema.name]);
+  const [related, setRelated] = useState<BrowseSpec | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setDetail(null);
+    describeCatalogObject(profile, null, object).then((value) => { if (!cancelled) setDetail(value); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [profile, object]);
 
   // Debounce global search
   const searchRef = useRef(globalSearch);
@@ -41,49 +55,19 @@ export function TablePreview({
     return () => clearTimeout(timer);
   }, [globalSearch]);
 
-  // Fetch total rows once
-  useEffect(() => {
-    let cancelled = false;
-    sqliteGetTotalRows(path, tableSchema.name)
-      .then((count) => { if (!cancelled) setTotalRows(count); })
-      .catch(() => { if (!cancelled) setTotalRows(0); });
-    return () => { cancelled = true; };
-  }, [path, tableSchema.name]);
-
-  // Fetch data on any state change
-  useEffect(() => {
-    let cancelled = false;
-    const fetch = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const result = await sqliteGetTablePageSorted(
-          path,
-          tableSchema.name,
-          page * pageSize,
-          pageSize,
-          sort || undefined,
-          filters.length > 0 ? filters : undefined,
-          debouncedSearch || undefined
-        );
-        if (!cancelled) {
-          setResultSet({
-            columns: result.columns,
-            rows: result.rows,
-            metadata: result.metadata,
-          });
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setError(e instanceof Error ? e.message : "Failed to load table data");
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    fetch();
-    return () => { cancelled = true; };
-  }, [path, tableSchema.name, page, pageSize, sort, filters, debouncedSearch, tableSchema.columns]);
+  const request = useMemo(() => ({
+    kind: "sqliteSorted" as const,
+    table: tableSchema.name,
+    sortColumn: sort?.column ?? null,
+    sortDirection: sort?.direction ?? null,
+    filters: filters.map((filter) => [filter.column, filter.op, filter.value] as [string, ColumnFilter["op"], string]),
+    globalSearch: debouncedSearch || null,
+  }), [tableSchema.name, sort, filters, debouncedSearch]);
+  const preview = useCapturedPreview(profile, request, page * pageSize, pageSize, undefined, edits?.phase);
+  const resultSet = preview.page?.result ?? null;
+  const loading = preview.loading;
+  const error = preview.error;
+  const totalRows = preview.fetched;
 
   // Reset to page 0 when filters/sort/search change
   const handleSort = (column: string) => {
@@ -118,12 +102,18 @@ export function TablePreview({
     setPage(0);
   };
 
-  const totalPages = totalRows !== null ? Math.max(1, Math.ceil(totalRows / pageSize)) : 1;
-  const startRow = page * pageSize + 1;
-  const endRow = totalRows !== null ? Math.min((page + 1) * pageSize, totalRows) : 0;
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+  const startRow = resultSet?.rows.length ? page * pageSize + 1 : 0;
+  const endRow = startRow ? startRow + (resultSet?.rows.length ?? 0) - 1 : 0;
 
-  if (loading && !resultSet) {
+  if (loading && !resultSet && !detail) {
     return <div className="table-preview-loading">Loading table data...</div>;
+  }
+
+  const foreignKeys = detail?.foreignKeys ?? [];
+  if (related) {
+    return <CatalogTablePreview key={objectKey(related.object)} profile={profile} object={related.object}
+      edits={edits} initialFilters={related.filters} onClose={() => setRelated(null)} />;
   }
 
   return (
@@ -133,10 +123,11 @@ export function TablePreview({
         <button className="table-preview-close" onClick={onClose} title="Close">✕</button>
         <span className="table-preview-title">{tableSchema.name}</span>
         <span className="table-preview-row-count">
-          {loading ? "..." : `${startRow}-${endRow} of ${totalRows ?? "?"}`}
+          {loading ? "..." : `${startRow}-${endRow} of ${totalRows}${preview.complete ? "" : "+"}`}
         </span>
         <select
           className="table-preview-page-size"
+          aria-label="Rows per page"
           value={pageSize}
           onChange={(e) => { setPageSize(Number(e.target.value)); setPage(0); }}
         >
@@ -156,6 +147,10 @@ export function TablePreview({
         />
       </div>
 
+      <CatalogDetails detail={detail} />
+      {detail && <TableWriteControls profile={profile} object={object} detail={detail} result={resultSet}
+        edits={edits} refresh={() => { setPage(0); preview.refresh(); }} />}
+
       {/* Column headers with sort/filter */}
       <div className="table-preview-headers">
         {tableSchema.columns.map((col) => (
@@ -174,8 +169,13 @@ export function TablePreview({
       {error && (
         <div className="table-preview-error">{error}</div>
       )}
+      {loading && <div className="table-preview-loading">Loading table data...</div>}
       {resultSet && (
-        <ResultGrid result={resultSet} />
+        <ResultGrid result={resultSet} exportData={preview.source && preview.page ? {
+          source: preview.source, start: preview.page.start, complete: preview.complete,
+        } : undefined} renderRowActions={foreignKeys.length
+          ? (row) => <RelatedRowActions columns={resultSet.columns} row={row} keys={foreignKeys} onOpen={setRelated} />
+          : undefined} />
       )}
 
       {/* Pagination */}

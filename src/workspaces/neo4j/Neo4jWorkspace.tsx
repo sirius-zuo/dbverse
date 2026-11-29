@@ -1,7 +1,10 @@
+import { useResultCapture } from "../../components/useResultCapture";
+import { QueryLibrary } from "../../components/QueryLibrary";
+import { recordExecutedQuery } from "../../api/queryLibrary";
 import { useState, useEffect, useCallback } from "react";
 import type { ConnectionProfile, Neo4jQueryResult } from "../../api/types";
 import { classifyCypherStatement } from "../../api/tauri";
-import { neo4jExecuteQuery } from "../../api/neo4j";
+import { neo4jExecuteQuery, neo4jExpandNeighbors } from "../../api/neo4j";
 import { extractApiError } from "../../api/errors";
 import { Neo4jResultView } from "./Neo4jResultView";
 
@@ -16,6 +19,7 @@ function extractError(err: unknown): string {
 }
 
 export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props) {
+  const { owner, executeCaptured } = useResultCapture();
   const [cypher, setCypher] = useState("RETURN 1");
   const [result, setResult] = useState<Neo4jQueryResult | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -44,16 +48,20 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
         );
         if (!confirmed) return;
       }
-      const res = await neo4jExecuteQuery(profile, initialPassword || null, cypherToRun);
+      const res = await executeCaptured((owner) =>
+        neo4jExecuteQuery(profile, initialPassword || null, cypherToRun, owner));
+      if (!res) return;
       setResult(res);
+      void recordExecutedQuery(profile.id, cypherToRun, true).catch(() => {});
       setConnStatus("ok");
     } catch (err) {
+      void recordExecutedQuery(profile.id, cypherToRun, false).catch(() => {});
       setMessage(extractError(err));
       setConnStatus("error");
     } finally {
       setRunning(false);
     }
-  }, [profile, initialPassword]);
+  }, [profile, initialPassword, executeCaptured]);
 
   useEffect(() => {
     if (!pendingQuery) return;
@@ -89,7 +97,9 @@ export function Neo4jWorkspace({ profile, initialPassword, pendingQuery }: Props
         placeholder="MATCH (n) RETURN n LIMIT 25"
       />
       {message && <div className="error-banner">{message}</div>}
-      <Neo4jResultView result={result} />
+      <QueryLibrary profileId={profile.id} draft={cypher} onOpen={setCypher} />
+      <Neo4jResultView result={result} captureOwner={owner} expand={(node, cursor) =>
+        neo4jExpandNeighbors(profile, initialPassword ?? null, node, cursor)} />
     </section>
   );
 }

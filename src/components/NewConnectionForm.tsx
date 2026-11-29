@@ -1,35 +1,44 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { ConnectionProfile, DatabaseKind, Neo4jScheme, PostgresSslMode } from "../api/types";
+import type { ConnectionProfile, DatabaseKind, Neo4jScheme, PostgresSslMode, SshConfig } from "../api/types";
+import { remoteSqlKind } from "../api/databaseKinds";
 
 interface Props {
   kind: DatabaseKind;
   initialProfile?: ConnectionProfile;
-  onConnect(profile: ConnectionProfile, password?: string): void;
+  onConnect(profile: ConnectionProfile, password?: string, sshPassword?: string): void;
   onCancel(): void;
 }
 
 export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }: Props) {
   const initCfg = initialProfile?.config;
+  const additionalSql = remoteSqlKind(kind);
+  const sqlConfig = initCfg && "host" in initCfg && "database" in initCfg && initCfg.kind !== "neo4j"
+    ? initCfg : undefined;
+  const initTls = sqlConfig?.kind !== "postgresql" ? sqlConfig?.tls : undefined;
 
   const [path, setPath] = useState(
     initCfg?.kind === "sqlite" || initCfg?.kind === "lancedb" ? initCfg.path : ""
   );
   const [host, setHost] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.host : "localhost"
+    sqlConfig?.host ?? "localhost"
   );
   const [port, setPort] = useState(
-    initCfg?.kind === "postgresql" ? String(initCfg.port) : "5432"
+    sqlConfig ? String(sqlConfig.port) : kind === "sqlserver" ? "1433" : additionalSql ? "3306" : "5432"
   );
   const [database, setDatabase] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.database : "postgres"
+    sqlConfig?.database ?? (kind === "sqlserver" ? "master" : additionalSql ? "" : "postgres")
   );
   const [username, setUsername] = useState(
-    initCfg?.kind === "postgresql" ? initCfg.username : "postgres"
+    sqlConfig?.username ?? (kind === "sqlserver" ? "sa" : additionalSql ? "root" : "postgres")
   );
   const [sslMode, setSslMode] = useState<PostgresSslMode>(
     initCfg?.kind === "postgresql" ? initCfg.sslMode : "prefer"
   );
+  const [tlsRootCertificate, setTlsRootCertificate] = useState(
+    initCfg?.kind === "postgresql" ? initCfg.tlsRootCertificate ?? "" : initTls?.rootCertificate ?? ""
+  );
+  const [verifyServer, setVerifyServer] = useState(initialProfile ? !!initTls : true);
   const [pgPassword, setPgPassword] = useState("");
   const [redisHost, setRedisHost] = useState(
     initCfg?.kind === "redis" ? initCfg.host : "127.0.0.1"
@@ -44,6 +53,8 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     initCfg?.kind === "redis" ? (initCfg.username ?? "") : ""
   );
   const [redisPassword, setRedisPassword] = useState("");
+  const [redisTls, setRedisTls] = useState(initCfg?.kind === "redis" && !!initCfg.tls);
+  const [redisRoot, setRedisRoot] = useState(initCfg?.kind === "redis" ? initCfg.tls?.rootCertificate ?? "" : "");
   const [redisSeparator, setRedisSeparator] = useState(
     initCfg?.kind === "redis" ? initCfg.keySeparator : ":"
   );
@@ -63,6 +74,8 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     initCfg?.kind === "neo4j" ? initCfg.database : "neo4j"
   );
   const [neo4jPassword, setNeo4jPassword] = useState("");
+  const [ssh, setSsh] = useState<SshConfig | null>(initialProfile?.ssh ?? null);
+  const [sshPassword, setSshPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   function buildProfile(): ConnectionProfile | null {
@@ -78,23 +91,31 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
       };
     }
     // postgresql
-    if (kind === "postgresql") {
+    if (kind === "postgresql" || additionalSql) {
       if (!host.trim()) { setError("Host is required."); return null; }
-      const portNum = parseInt(port, 10);
-      if (!port.trim() || isNaN(portNum)) { setError("Port must be a number."); return null; }
+      const portNum = Number(port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        setError("Port must be between 1 and 65535.");
+        return null;
+      }
       if (!database.trim()) { setError("Database is required."); return null; }
       if (!username.trim()) { setError("Username is required."); return null; }
+      const connection = {
+        host: host.trim(), port: portNum, database: database.trim(), username: username.trim(),
+      };
       return {
         id: initialProfile?.id ?? crypto.randomUUID(),
         displayName: `${username.trim()}@${host.trim()}/${database.trim()}`,
-        kind: "postgresql",
-        config: {
-          kind: "postgresql",
-          host: host.trim(),
-          port: portNum,
-          database: database.trim(),
-          username: username.trim(),
+        kind,
+        config: kind === "postgresql" ? {
+          kind, ...connection,
           sslMode,
+          ...(sslMode === "verifyFull" && tlsRootCertificate.trim()
+            ? { tlsRootCertificate: tlsRootCertificate.trim() }
+            : {}),
+        } : {
+          kind, ...connection,
+          ...(verifyServer ? { tls: { rootCertificate: tlsRootCertificate.trim() || null } } : {}),
         },
         secretRefs: initialProfile?.secretRefs ?? [],
         lastUsedAt: null,
@@ -120,6 +141,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
           username: redisUsername.trim() || null,
           db: dbNum,
           keySeparator: redisSeparator || ":",
+          ...(redisTls ? { tls: { rootCertificate: redisRoot.trim() || null } } : {}),
         },
         secretRefs: initialProfile?.secretRefs ?? [],
         lastUsedAt: null,
@@ -167,10 +189,31 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
     if (!profile) return;
     const password =
       kind === "postgresql" ? pgPassword || undefined :
+      additionalSql ? pgPassword :
       kind === "redis" ? redisPassword :
       kind === "neo4j" ? neo4jPassword :
       undefined;
-    onConnect(profile, password);
+    if (!ssh) {
+      onConnect(profile, password);
+      return;
+    }
+    const fingerprint = ssh.fingerprint.trim();
+    if (!ssh.host.trim() || !ssh.username.trim() || !Number.isInteger(ssh.port) || ssh.port < 1 || ssh.port > 65535) {
+      setError("Enter an SSH host, username and port between 1 and 65535.");
+      return;
+    }
+    if (!/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)) {
+      setError("Enter the bastion’s SHA256 host key fingerprint.");
+      return;
+    }
+    if (!initialProfile && !sshPassword) {
+      setError("Enter the SSH password.");
+      return;
+    }
+    onConnect({
+      ...profile,
+      ssh: { ...ssh, host: ssh.host.trim(), username: ssh.username.trim(), fingerprint },
+    }, password, sshPassword || undefined);
   }
 
   return (
@@ -199,7 +242,7 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
         </label>
       )}
 
-      {kind === "postgresql" && (
+      {(kind === "postgresql" || additionalSql) && (
         <>
           <label className="field-label">
             Host
@@ -227,18 +270,32 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
               placeholder="Leave blank if no password"
             />
           </label>
-          <label className="field-label">
+          {kind === "postgresql" ? <label className="field-label">
             SSL Mode
             <select
               aria-label="SSL Mode"
               value={sslMode}
               onChange={(e) => setSslMode(e.target.value as PostgresSslMode)}
             >
-              <option value="disable">disable</option>
-              <option value="prefer">prefer</option>
-              <option value="require">require</option>
+              <option value="disable">Disable TLS</option>
+              <option value="prefer">Prefer TLS (identity unverified)</option>
+              <option value="require">Require TLS (identity unverified)</option>
+              <option value="verifyFull">Require TLS and verify server identity</option>
             </select>
-          </label>
+          </label> : <label className="field-label">
+            <input type="checkbox" checked={verifyServer} onChange={(event) => setVerifyServer(event.target.checked)} />
+            Require TLS and verify server identity
+          </label>}
+          {(kind === "postgresql" ? sslMode === "verifyFull" : verifyServer) && (
+            <label className="field-label">
+              CA certificate path
+              <input
+                value={tlsRootCertificate}
+                onChange={(event) => setTlsRootCertificate(event.target.value)}
+                placeholder="Optional PEM file"
+              />
+            </label>
+          )}
         </>
       )}
 
@@ -311,6 +368,53 @@ export function NewConnectionForm({ kind, initialProfile, onConnect, onCancel }:
         </>
       )}
 
+      {kind === "redis" && (
+        <>
+          <label className="field-label">
+            <input type="checkbox" checked={redisTls} onChange={(event) => setRedisTls(event.target.checked)} />
+            Require TLS and verify server identity
+          </label>
+          {redisTls && (
+            <label className="field-label">
+              Redis CA certificate path
+              <input value={redisRoot} onChange={(event) => setRedisRoot(event.target.value)} placeholder="Optional PEM file" />
+            </label>
+          )}
+        </>
+      )}
+      {kind !== "sqlite" && kind !== "lancedb" && (
+        <>
+          <label className="field-label">
+            <input type="checkbox" checked={ssh !== null} onChange={(event) => {
+              setSsh(event.target.checked ? { host: "", port: 22, username: "", fingerprint: "" } : null);
+              setSshPassword("");
+            }} />
+            Use SSH tunnel
+          </label>
+          {ssh && (
+            <fieldset>
+              <legend>SSH bastion</legend>
+              <label className="field-label">SSH host
+                <input value={ssh.host} onChange={(event) => setSsh({ ...ssh, host: event.target.value })} />
+              </label>
+              <label className="field-label">SSH port
+                <input type="number" min={1} max={65535} value={ssh.port || ""}
+                  onChange={(event) => setSsh({ ...ssh, port: Number(event.target.value) })} />
+              </label>
+              <label className="field-label">SSH username
+                <input value={ssh.username} onChange={(event) => setSsh({ ...ssh, username: event.target.value })} />
+              </label>
+              <label className="field-label">SSH host key fingerprint
+                <input value={ssh.fingerprint} onChange={(event) => setSsh({ ...ssh, fingerprint: event.target.value })}
+                  placeholder="SHA256:… from your bastion administrator" />
+              </label>
+              <label className="field-label">SSH password
+                <input type="password" value={sshPassword} onChange={(event) => setSshPassword(event.target.value)} />
+              </label>
+            </fieldset>
+          )}
+        </>
+      )}
       {error && <div className="error-banner">{error}</div>}
 
       <div className="form-actions">

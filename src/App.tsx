@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { extractApiError } from "./api/errors";
+import { closeSqlSession, finishTransaction, tabTransaction, type TransactionAction, type TransactionState } from "./api/session";
 import { appVersion } from "./api/tauri";
+import { usesSqlSession } from "./api/databaseKinds";
 import { listConnections, saveConnection, deleteConnection } from "./api/profiles";
-import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema } from "./api/types";
+import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema } from "./api/types";
 import { DbTypePicker } from "./components/DbTypePicker";
 import { PgPasswordModal } from "./components/PgPasswordModal";
 import { Sidebar } from "./components/Sidebar";
-import { WorkspaceArea } from "./components/WorkspaceArea";
+import { WorkspaceArea, type WorkspaceSelection } from "./components/WorkspaceArea";
 
 export function App() {
   const [version, setVersion] = useState<string>("loading");
@@ -18,12 +22,15 @@ export function App() {
     tabId: string;
     profile: ConnectionProfile;
     password?: string;
+    sshPassword?: string;
     error?: string;
   } | null>(null);
-  const [selectedTable, setSelectedTable] = useState<{ profileId: string; tableName: string } | null>(null);
-  const [selectedDataset, setSelectedDataset] = useState<{ profileId: string; datasetName: string } | null>(null);
-  const [selectedRedisKey, setSelectedRedisKey] = useState<{ profileId: string; key: string } | null>(null);
-  const [selectedNeo4jQuery, setSelectedNeo4jQuery] = useState<{ profileId: string; cypher: string; nonce: string } | null>(null);
+  const [selections, setSelections] = useState<Record<string, WorkspaceSelection>>({});
+  const [pendingClose, setPendingClose] = useState<{
+    tabId: string; sessionId: string; state: TransactionState; deleteProfileId?: string;
+  } | null>(null);
+  const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
 
   useEffect(() => {
     void appVersion().then(setVersion).catch(() => setVersion("unknown"));
@@ -73,7 +80,12 @@ export function App() {
     setActiveTabId(tab.id);
   }
 
-  function closeTab(id: string) {
+  function removeTab(id: string) {
+    const tab = tabs.find((tab) => tab.id === id);
+    if (tab?.type === "workspace" && tab.profile.ssh) {
+      void configureSsh(tab.profile.id, null).catch(() => {});
+    }
+    clearSelection(id);
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
       const next = prev.filter((t) => t.id !== id);
@@ -83,6 +95,51 @@ export function App() {
       });
       return next;
     });
+  }
+
+  async function closeTab(id: string, deleteProfileId?: string) {
+    if (closing || pendingClose) return;
+    const tab = tabs.find((tab) => tab.id === id);
+    const isSqlTab = tab?.type === "workspace" && usesSqlSession(tab.profile.kind);
+    setCloseError(null);
+    setClosing(true);
+    try {
+      const transaction = isSqlTab ? await tabTransaction(id) : null;
+      if (transaction) {
+        const [sessionId, state] = transaction;
+        if (state.phase !== "idle") {
+          setPendingClose({ tabId: id, sessionId, state, deleteProfileId });
+          return;
+        }
+        await closeSqlSession(sessionId);
+      }
+      removeTab(id);
+      if (deleteProfileId) await deleteSavedProfile(deleteProfileId);
+    } catch (error) {
+      setCloseError(extractApiError(error, deleteProfileId ? "Could not delete the connection." : "Could not close the tab."));
+    } finally {
+      setClosing(false);
+    }
+  }
+
+  async function resolveClose(action?: TransactionAction) {
+    if (!pendingClose || closing) return;
+    setClosing(true);
+    setCloseError(null);
+    try {
+      if (action) await finishTransaction(pendingClose.sessionId, action);
+      await closeSqlSession(pendingClose.sessionId);
+      removeTab(pendingClose.tabId);
+      setPendingClose(null);
+      if (pendingClose.deleteProfileId) await deleteSavedProfile(pendingClose.deleteProfileId);
+    } catch (error) {
+      setCloseError(extractApiError(error, pendingClose.deleteProfileId
+        ? "Could not delete the connection." : "Could not resolve the transaction."));
+      const updated = await tabTransaction(pendingClose.tabId).catch(() => null);
+      if (updated) setPendingClose({ ...pendingClose, state: updated[1] });
+    } finally {
+      setClosing(false);
+    }
   }
 
   function handleNew() {
@@ -99,15 +156,18 @@ export function App() {
       (t) => t.type === "workspace" && t.profile.id === profile.id
     );
     if (existing) { setActiveTabId(existing.id); return; }
-    if (profile.kind === "postgresql" || profile.kind === "redis" || profile.kind === "neo4j") {
+    if (profile.kind !== "sqlite" && profile.kind !== "lancedb") {
       setPendingOpenPg(profile);
       return;
     }
     openTab({ id: crypto.randomUUID(), type: "workspace", profile, unsaved: false });
   }
 
-  function handleOpenPgWithPassword(password: string) {
+  async function handleOpenPgWithPassword(password: string, sshPassword?: string) {
     if (!pendingOpenPg) return;
+    if (pendingOpenPg.ssh) {
+      await configureSsh(pendingOpenPg.id, sshPassword ?? null);
+    }
     openTab({
       id: crypto.randomUUID(),
       type: "workspace",
@@ -127,28 +187,44 @@ export function App() {
   }
 
   async function handleDelete(profile: ConnectionProfile) {
-    const toClose = tabs
-      .filter(
-        (t) =>
-          (t.type === "workspace" || t.type === "edit-connection") &&
-          t.profile.id === profile.id
-      )
-      .map((t) => t.id);
-    const remaining = tabs.filter((t) => !toClose.includes(t.id));
-    setTabs(remaining);
-    if (toClose.includes(activeTabId ?? "")) {
-      setActiveTabId(remaining[0]?.id ?? null);
+    if (closing || pendingClose) return;
+    const workspace = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === profile.id);
+    if (workspace) {
+      await closeTab(workspace.id, profile.id);
+      return;
     }
-    const updated = await deleteConnection(profile.id).catch(() => savedProfiles);
+    setCloseError(null);
+    setClosing(true);
+    try {
+      await deleteSavedProfile(profile.id);
+    } catch (error) {
+      setCloseError(extractApiError(error, "Could not delete the connection."));
+    } finally {
+      setClosing(false);
+    }
+  }
+
+  async function deleteSavedProfile(id: string) {
+    const updated = await deleteConnection(id);
     setSavedProfiles(updated);
+    for (const tab of tabs) {
+      if (tab.type === "edit-connection" && tab.profile.id === id) removeTab(tab.id);
+    }
   }
 
-  function handleConnectNew(tabId: string, profile: ConnectionProfile, password?: string) {
+  function handleConnectNew(tabId: string, profile: ConnectionProfile, password?: string, sshPassword?: string) {
     // Don't open a workspace yet — wait for the user to choose Save or Skip
-    setPendingSave({ tabId, profile, password });
+    setPendingSave({ tabId, profile, password, sshPassword });
   }
 
-  async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile) {
+  async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile, sshPassword?: string) {
+    const open = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === updatedProfile.id);
+    const openTransaction = open?.type === "workspace" && usesSqlSession(open.profile.kind)
+      ? await tabTransaction(open.id).catch(() => null) : null;
+    const updateOpenWorkspace = !openTransaction || openTransaction[1].phase === "idle";
+    if (open && updateOpenWorkspace && (sshPassword || (open.type === "workspace" && open.profile.ssh && !updatedProfile.ssh))) {
+      await configureSsh(updatedProfile.id, updatedProfile.ssh ? sshPassword ?? null : null);
+    }
     const updated = await saveConnection(updatedProfile).catch(() => savedProfiles);
     setSavedProfiles(updated);
     // Close the edit tab and update the matching workspace tab if open
@@ -156,7 +232,7 @@ export function App() {
       prev
         .filter((t) => t.id !== tabId)
         .map((t) =>
-          t.type === "workspace" && t.profile.id === updatedProfile.id
+          updateOpenWorkspace && t.type === "workspace" && t.profile.id === updatedProfile.id
             ? { ...t, profile: updatedProfile }
             : t
         )
@@ -165,12 +241,13 @@ export function App() {
 
   async function handleSave(tabId: string, name: string) {
     if (!pendingSave) return;
-    const { password, profile } = pendingSave;
+    const { password, profile, sshPassword } = pendingSave;
     const profileToSave: ConnectionProfile = { ...profile, displayName: name };
 
     let updated: ConnectionProfile[];
     try {
       updated = await saveConnection(profileToSave);
+      if (profileToSave.ssh) await configureSsh(profileToSave.id, sshPassword ?? null);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message :
@@ -191,9 +268,17 @@ export function App() {
     setPendingSave(null);
   }
 
-  function handleSkipSave(tabId: string) {
+  async function handleSkipSave(tabId: string) {
     if (!pendingSave) return;
-    const { password, profile } = pendingSave;
+    const { password, profile, sshPassword } = pendingSave;
+    if (profile.ssh) {
+      try {
+        await configureSsh(profile.id, sshPassword ?? null);
+      } catch (error) {
+        setPendingSave((prev) => prev && { ...prev, error: extractApiError(error, "Could not set SSH credentials.") });
+        return;
+      }
+    }
     setTabs((prev) =>
       prev.map((t) =>
         t.id === tabId
@@ -209,35 +294,37 @@ export function App() {
     setPendingSave(null);
   }
 
-  function handleTableSelect(profile: ConnectionProfile, tableId: string) {
-    const tableName = tableId.startsWith("table:") ? tableId.slice(6) : tableId;
-    setSelectedTable({ profileId: profile.id, tableName });
-    setSelectedDataset(null);
-    setSelectedRedisKey(null);
-    setSelectedNeo4jQuery(null);
+  function clearSelection(tabId: string) {
+    setSelections((previous) => {
+      const next = { ...previous };
+      delete next[tabId];
+      return next;
+    });
   }
 
-  function handleDatasetSelect(_profile: ConnectionProfile, datasetId: string, _schema: LanceDbDatasetSchema) {
+  function selectInTab(profileId: string, selection: WorkspaceSelection) {
+    const tab = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === profileId);
+    if (tab) setSelections((previous) => ({ ...previous, [tab.id]: selection }));
+  }
+
+  function handleTableSelect(profile: ConnectionProfile, _tableId: string, schema: TableSchema) {
+    selectInTab(profile.id, { table: { profileId: profile.id, tableName: schema.name, object: schema.object } });
+  }
+
+  function handleDatasetSelect(profile: ConnectionProfile, datasetId: string, _schema: LanceDbDatasetSchema) {
     const datasetName = datasetId.startsWith("dataset:") ? datasetId.slice(8) : datasetId;
-    setSelectedDataset({ profileId: _profile.id, datasetName });
-    setSelectedTable(null);
-    setSelectedRedisKey(null);
-    setSelectedNeo4jQuery(null);
+    selectInTab(profile.id, { dataset: { profileId: profile.id, datasetName } });
   }
 
   function handleRedisKeySelect(profile: ConnectionProfile, key: string) {
-    setSelectedRedisKey({ profileId: profile.id, key });
-    setSelectedTable(null);
-    setSelectedDataset(null);
-    setSelectedNeo4jQuery(null);
+    selectInTab(profile.id, { redisKey: key });
   }
 
   function handleNeo4jQuerySelect(profile: ConnectionProfile, cypher: string) {
-    setSelectedNeo4jQuery({ profileId: profile.id, cypher, nonce: crypto.randomUUID() });
-    setSelectedTable(null);
-    setSelectedDataset(null);
-    setSelectedRedisKey(null);
+    selectInTab(profile.id, { neo4jQuery: { cypher, nonce: crypto.randomUUID() } });
   }
+
+  const activeSelection = activeTabId ? selections[activeTabId] : undefined;
 
   if (activeDbKind === null) {
     return (
@@ -265,16 +352,41 @@ export function App() {
         onDatasetSelect={handleDatasetSelect}
         onRedisKeySelect={handleRedisKeySelect}
         onNeo4jQuerySelect={handleNeo4jQuerySelect}
-        selectedTable={selectedTable}
-        selectedDataset={selectedDataset}
+        selectedTable={activeSelection?.table ?? null}
+        selectedDataset={activeSelection?.dataset ?? null}
       />
       {pendingOpenPg && (
         <PgPasswordModal
           profileName={pendingOpenPg.displayName}
+          useSsh={!!pendingOpenPg.ssh}
           onConfirm={handleOpenPgWithPassword}
           onCancel={() => setPendingOpenPg(null)}
         />
       )}
+      {pendingClose && (
+        <div className="modal-overlay">
+          <div className="modal" role="dialog" aria-modal="true"
+            aria-label={pendingClose.deleteProfileId ? "Delete connection" : "Close SQL tab"}>
+            <h3>{pendingClose.state.phase === "unknown" ? "Transaction outcome unknown"
+              : pendingClose.deleteProfileId ? "Delete connection" : "Close SQL tab"}</h3>
+            {pendingClose.state.phase === "unknown"
+              ? <p>The server did not confirm the transaction outcome.</p>
+              : <p>{pendingClose.deleteProfileId
+                ? "Resolve the open transaction before deleting this connection."
+                : "Resolve the open transaction before closing this tab."}</p>}
+            {closeError && <p role="alert">{closeError}</p>}
+            <div className="modal-actions">
+              {pendingClose.state.phase === "pending" && <button disabled={closing} onClick={() => void resolveClose("commit")}>Commit</button>}
+              {["pending", "failed"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose("rollback")}>Roll Back</button>}
+              {["idle", "unknown"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose()}>
+                {pendingClose.deleteProfileId ? "Delete connection" : "Close tab"}
+              </button>}
+              <button disabled={closing} onClick={() => { setPendingClose(null); setCloseError(null); }}>Stay</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!pendingClose && closeError && <div className="error-banner" role="alert">{closeError}</div>}
       <WorkspaceArea
         tabs={tabs}
         activeTabId={activeTabId}
@@ -288,17 +400,14 @@ export function App() {
         onSave={handleSave}
         onSkipSave={handleSkipSave}
         onCancelSave={handleCancelSave}
-        selectedTable={selectedTable}
-        selectedDataset={selectedDataset}
-        selectedRedisKey={selectedRedisKey}
-        selectedNeo4jQuery={selectedNeo4jQuery}
-        onTablePreviewClose={() => {
-          setSelectedTable(null);
-          setSelectedDataset(null);
-          setSelectedRedisKey(null);
-          setSelectedNeo4jQuery(null);
-        }}
+        selections={selections}
+        onTablePreviewClose={clearSelection}
       />
     </main>
   );
+}
+
+
+function configureSsh(profileId: string, password: string | null): Promise<void> {
+  return invoke("configure_ssh_session", { profileId, password });
 }

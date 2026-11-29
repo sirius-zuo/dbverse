@@ -5,12 +5,21 @@ import { describe, expect, it, vi } from "vitest";
 import { DbTypePicker } from "./DbTypePicker";
 
 describe("DbTypePicker", () => {
-  it("renders all three db type cards", () => {
+  it("renders database type cards", () => {
     render(<DbTypePicker onSelect={vi.fn()} />);
     expect(screen.getByText("SQLite")).toBeInTheDocument();
     expect(screen.getByText("PostgreSQL")).toBeInTheDocument();
     expect(screen.getByText("LanceDB")).toBeInTheDocument();
   });
+
+  it.each([["MySQL", "mysql"], ["MariaDB", "mariadb"], ["SQL Server", "sqlserver"]])(
+    "selects the %s product independently", async (label, kind) => {
+      const onSelect = vi.fn();
+      render(<DbTypePicker onSelect={onSelect} />);
+      await userEvent.click(screen.getByText(label));
+      expect(onSelect).toHaveBeenCalledWith(kind);
+    },
+  );
 
   it("calls onSelect with sqlite when SQLite card is clicked", async () => {
     const onSelect = vi.fn();
