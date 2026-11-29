@@ -34,6 +34,14 @@ impl SqliteConnector {
     }
 
     pub fn execute_sqlite_query(connection: &Connection, sql: &str) -> rusqlite::Result<ResultSet> {
+        Self::execute_sqlite_query_with_params(connection, sql, &[])
+    }
+
+    pub(crate) fn execute_sqlite_query_with_params(
+        connection: &Connection,
+        sql: &str,
+        parameters: &[rusqlite::types::Value],
+    ) -> rusqlite::Result<ResultSet> {
         let mut statement = connection.prepare(sql)?;
         let column_names: Vec<String> =
             statement.column_names().iter().map(|name| name.to_string()).collect();
@@ -46,13 +54,13 @@ impl SqliteConnector {
             })
             .collect::<Vec<_>>();
 
-        let rows_iter = statement.query_map([], |row| {
+        let rows_iter = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
             let mut values = Vec::with_capacity(column_names.len());
             for index in 0..column_names.len() {
                 let value_ref = row.get_ref(index)?;
                 let value = match value_ref {
                     rusqlite::types::ValueRef::Null => Value::Null,
-                    rusqlite::types::ValueRef::Integer(value) => Value::Integer(value),
+                    rusqlite::types::ValueRef::Integer(value) => Value::integer(value),
                     rusqlite::types::ValueRef::Real(value) => Value::Float(value),
                     rusqlite::types::ValueRef::Text(value) => {
                         Value::Text(String::from_utf8_lossy(value).to_string())

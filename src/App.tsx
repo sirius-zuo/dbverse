@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { appVersion } from "./api/tauri";
 import { listConnections, saveConnection, deleteConnection } from "./api/profiles";
-import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema } from "./api/types";
+import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema, TableSelection } from "./api/types";
 import { DbTypePicker } from "./components/DbTypePicker";
 import { PgPasswordModal } from "./components/PgPasswordModal";
 import { Sidebar } from "./components/Sidebar";
@@ -20,7 +20,7 @@ export function App() {
     password?: string;
     error?: string;
   } | null>(null);
-  const [selectedTable, setSelectedTable] = useState<{ profileId: string; tableName: string } | null>(null);
+  const [selectedTable, setSelectedTable] = useState<TableSelection | null>(null);
   const [selectedDataset, setSelectedDataset] = useState<{ profileId: string; datasetName: string } | null>(null);
   const [selectedRedisKey, setSelectedRedisKey] = useState<{ profileId: string; key: string } | null>(null);
   const [selectedNeo4jQuery, setSelectedNeo4jQuery] = useState<{ profileId: string; cypher: string; nonce: string } | null>(null);
@@ -209,9 +209,8 @@ export function App() {
     setPendingSave(null);
   }
 
-  function handleTableSelect(profile: ConnectionProfile, tableId: string) {
-    const tableName = tableId.startsWith("table:") ? tableId.slice(6) : tableId;
-    setSelectedTable({ profileId: profile.id, tableName });
+  function handleTableSelect(profile: ConnectionProfile, _tableId: string, schema: TableSchema) {
+    setSelectedTable({ profileId: profile.id, tableName: schema.name, object: schema.object });
     setSelectedDataset(null);
     setSelectedRedisKey(null);
     setSelectedNeo4jQuery(null);

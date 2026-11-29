@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ResultValue, ResultSet } from "../api/types";
 
 interface ResultGridProps {
   result: ResultSet | null;
+  renderRowActions?(row: ResultValue[]): ReactNode;
 }
 
 function renderValue(value: ResultValue): string {
@@ -22,7 +23,7 @@ function copyValue(value: ResultValue): void {
   navigator.clipboard.writeText(value.type === "vector" ? JSON.stringify(value.value) : renderValue(value));
 }
 
-export function ResultGrid({ result }: ResultGridProps) {
+export function ResultGrid({ result, renderRowActions }: ResultGridProps) {
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -79,12 +80,13 @@ export function ResultGrid({ result }: ResultGridProps) {
       onClick={() => setHighlighted(null)}
     >
       <div className="result-row result-header" role="row">
-        {result.columns.map((column) => (
-          <div key={column.name} className="result-cell" role="columnheader">
+        {result.columns.map((column, index) => (
+          <div key={index} className="result-cell" role="columnheader">
             {column.name}
             <small>{column.databaseType ?? column.valueType}</small>
           </div>
         ))}
+        {renderRowActions && <div className="result-cell" role="columnheader">Related rows</div>}
       </div>
       {result.rows.map((row, rowIndex) => (
         <div key={rowIndex} className="result-row" role="row">
@@ -108,6 +110,7 @@ export function ResultGrid({ result }: ResultGridProps) {
               {renderValue(value)}
             </div>
           ))}
+          {renderRowActions && <div className="result-cell" role="cell">{renderRowActions(row)}</div>}
         </div>
       ))}
       {contextMenu && contextMenu.value && (

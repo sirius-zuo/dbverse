@@ -196,6 +196,14 @@ pub async fn execute_postgres_query(
     client: &Client,
     sql: &str,
 ) -> Result<ResultSet, tokio_postgres::Error> {
+    execute_postgres_query_with_params(client, sql, &[]).await
+}
+
+pub(crate) async fn execute_postgres_query_with_params(
+    client: &impl tokio_postgres::GenericClient,
+    sql: &str,
+    parameters: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<ResultSet, tokio_postgres::Error> {
     let statement = client.prepare(sql).await?;
     let columns = statement
         .columns()
@@ -206,7 +214,7 @@ pub async fn execute_postgres_query(
             database_type: Some(column.type_().name().to_string()),
         })
         .collect();
-    let rows = client.query(&statement, &[]).await?;
+    let rows = client.query(&statement, parameters).await?;
 
     let values: Vec<Vec<Value>> = rows
         .iter()

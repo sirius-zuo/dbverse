@@ -133,8 +133,8 @@ cargo test                 # Rust unit tests only
 
 | Database | Connector | Features |
 |----------|-----------|----------|
-| **SQLite** | `rusqlite` | Query execution, schema discovery, paginated table/view browsing with sort and filter |
-| **PostgreSQL** | `tokio-postgres` | Async query execution, schema discovery, TLS with optional hostname and certificate verification, exact numeric results |
+| **SQLite** | `rusqlite` | Query execution, paginated table and view browsing with sort and filter, table definitions, triggers, and foreign-key navigation |
+| **PostgreSQL** | `tokio-postgres` | Schema-qualified browsing, sortable and filterable previews, definitions and foreign-key navigation, TLS with optional identity verification, and exact numeric results |
 | **LanceDB** | `lancedb` | Paginated dataset browsing and nearest-neighbor search on the selected vector field with OpenAI-compatible embeddings |
 | **Redis** | `redis 0.27` | Key browser with namespace tree, all data types (string/hash/list/set/zset/stream), TTL, command editor |
 | **Neo4j** | `neo4rs` | Cypher editor, table and graph results, node and relationship inspector |

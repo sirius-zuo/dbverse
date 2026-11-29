@@ -42,7 +42,7 @@ export function WorkspaceRouter({ profile, sessionPassword, selectedTable, selec
   if (profile.kind === "postgresql") {
     const pgTableSelection =
       selectedTable && selectedTable.profileId === profile.id
-        ? selectedTable.tableName
+        ? selectedTable.object ?? null
         : null;
     return (
       <PostgresWorkspace

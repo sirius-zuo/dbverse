@@ -4,6 +4,12 @@ import { SidebarTree } from "./SidebarTree";
 import type { ConnectionProfile, TableSchema } from "../api/types";
 import * as browseApi from "../api/browse";
 import * as lancedbApi from "../api/lancedb";
+import { listCatalog } from "../api/catalog";
+
+vi.mock("../api/catalog", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/catalog")>(),
+  listCatalog: vi.fn(),
+}));
 
 vi.mock("../api/browse", () => ({
   sqliteListTables: vi.fn(),
@@ -37,6 +43,28 @@ const mockSchema: TableSchema = {
 };
 
 describe("SidebarTree", () => {
+  it("selects the matching schema-qualified PostgreSQL object", async () => {
+    const profile: ConnectionProfile = {
+      id: "pg", displayName: "PostgreSQL", kind: "postgresql",
+      config: { kind: "postgresql", host: "localhost", port: 5432, database: "app",
+        username: "postgres", sslMode: "prefer" },
+      secretRefs: [], lastUsedAt: null,
+    };
+    const makeObject = (schema: string) => ({
+      catalog: "app", schema, name: "events", kind: "table" as const, identity: null,
+    });
+    vi.mocked(listCatalog).mockResolvedValue([makeObject("public"), makeObject("analytics")]);
+    const onTableSelect = vi.fn();
+    render(<SidebarTree profile={profile} sessionPassword="" selectedTable={null}
+      onTableSelect={onTableSelect} onDatasetSelect={vi.fn()} onRedisKeySelect={vi.fn()}
+      onNeo4jQuerySelect={vi.fn()} />);
+    const search = await screen.findByRole("searchbox", { name: "Search database objects" });
+    fireEvent.change(search, { target: { value: "analytics.events" } });
+    fireEvent.click(screen.getByRole("button", { name: "events" }));
+    expect(onTableSelect).toHaveBeenCalledWith(expect.any(String),
+      expect.objectContaining({ object: makeObject("analytics") }));
+  });
+
   it("renders loading state initially", () => {
     render(<SidebarTree profile={mockProfile} selectedTable={null} onTableSelect={() => {}} onDatasetSelect={() => {}} onRedisKeySelect={() => {}} onNeo4jQuerySelect={() => {}} />);
     expect(screen.getByText(/Loading/i)).toBeTruthy();

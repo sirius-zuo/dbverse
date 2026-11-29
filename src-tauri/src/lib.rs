@@ -1,4 +1,5 @@
 pub mod connectors;
+mod catalog;
 pub mod domain;
 pub mod embeddings;
 pub mod errors;
@@ -155,6 +156,60 @@ async fn postgres_execute_query(
             operation_id: None,
         })
     })
+}
+
+fn catalog_error(error: impl std::fmt::Display) -> AppRuntimeError {
+    AppRuntimeError::User(AppError {
+        category: errors::AppErrorCategory::QueryError,
+        message: "Could not read database objects.".into(),
+        recovery_hint: None,
+        technical_details: Some(error.to_string()),
+        operation_id: None,
+    })
+}
+
+#[tauri::command]
+async fn list_catalog(
+    profile: domain::ConnectionProfile,
+    password: Option<String>,
+) -> Result<Vec<catalog::ObjectRef>, AppRuntimeError> {
+    let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
+        .await.map_err(catalog_error)?;
+    catalog::list_pg_objects(&client).await.map_err(catalog_error)
+}
+
+#[tauri::command]
+async fn describe_catalog_object(
+    profile: domain::ConnectionProfile,
+    password: Option<String>,
+    object: catalog::ObjectRef,
+) -> Result<catalog::ObjectDetail, AppRuntimeError> {
+    if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
+        let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(catalog_error)?;
+        return catalog::describe_sqlite_table(&connection, &object.name).map_err(catalog_error);
+    }
+    let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
+        .await.map_err(catalog_error)?;
+    catalog::describe_pg_object(&client, &object).await.map_err(catalog_error)
+}
+
+#[tauri::command]
+async fn browse_catalog_rows(
+    profile: domain::ConnectionProfile,
+    password: Option<String>,
+    request: catalog::BrowseSpec,
+    start: usize,
+    limit: usize,
+) -> Result<catalog::BrowsePage, AppRuntimeError> {
+    if let domain::ConnectionConfig::Sqlite { path } = &profile.config {
+        let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(catalog_error)?;
+        return catalog::browse_sqlite_rows(&connection, &request, start, limit).map_err(catalog_error);
+    }
+    let (client, _driver) = connectors::postgres::open_postgres(&profile, password.as_deref(), None)
+        .await.map_err(catalog_error)?;
+    catalog::browse_pg_rows(&client, &request, start, limit).await.map_err(catalog_error)
 }
 
 #[tauri::command]
@@ -500,6 +555,9 @@ pub fn run() {
             sqlite_get_table_page_sorted,
             sqlite_get_total_rows,
             postgres_execute_query,
+            list_catalog,
+            describe_catalog_object,
+            browse_catalog_rows,
             embed_text_openai,
             search_lancedb,
             lancedb_list_datasets,

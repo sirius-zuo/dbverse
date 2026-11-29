@@ -1,3 +1,5 @@
+import type { ObjectRef } from "./catalog";
+
 export type DatabaseKind = "sqlite" | "postgresql" | "lancedb" | "redis" | "neo4j";
 
 export type PostgresSslMode = "disable" | "prefer" | "require" | "verifyFull";
@@ -151,6 +153,7 @@ export interface TableIndex {
 }
 
 export interface TableSchema {
+  object?: ObjectRef;
   name: string;
   columns: TableColumn[];
   indexes: TableIndex[];
@@ -176,6 +179,7 @@ export interface SortConfig {
 export interface TableSelection {
   profileId: string;
   tableName: string;
+  object?: ObjectRef;
 }
 
 /** Represents a selected dataset for the preview panel (LanceDB) */

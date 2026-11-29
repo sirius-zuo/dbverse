@@ -89,6 +89,7 @@ export function SQLiteWorkspace({ profile, selectedTable, onTablePreviewClose }:
       )}
       {selectedTable && tableSchema && (
         <TablePreview
+          key={tableSchema.name}
           profile={profile}
           tableSchema={tableSchema}
           onClose={onTablePreviewClose}

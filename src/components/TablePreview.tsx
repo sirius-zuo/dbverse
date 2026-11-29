@@ -2,6 +2,9 @@ import { useEffect, useState, useRef } from "react";
 import type { ConnectionProfile, ColumnFilter, SortConfig, TableSchema, ResultValue, ResultSet } from "../api/types";
 import { sqliteGetTablePageSorted, sqliteGetTotalRows } from "../api/browse";
 import { ResultGrid } from "./ResultGrid";
+import { CatalogTablePreview } from "./CatalogTablePreview";
+import { CatalogDetails, RelatedRowActions } from "./CatalogDetails";
+import { describeCatalogObject, objectKey, type BrowseSpec, type ObjectDetail } from "../api/catalog";
 
 interface TablePreviewProps {
   profile: ConnectionProfile;
@@ -30,6 +33,17 @@ export function TablePreview({
   const [filters, setFilters] = useState<ColumnFilter[]>([]);
   const [globalSearch, setGlobalSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  const [detail, setDetail] = useState<ObjectDetail | null>(null);
+  const [related, setRelated] = useState<BrowseSpec | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setDetail(null);
+    describeCatalogObject(profile, null, {
+      catalog: "main", schema: null, name: tableSchema.name, kind: "table", identity: null,
+    }).then((value) => { if (!cancelled) setDetail(value); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [profile, tableSchema.name]);
 
   // Debounce global search
   const searchRef = useRef(globalSearch);
@@ -126,6 +140,12 @@ export function TablePreview({
     return <div className="table-preview-loading">Loading table data...</div>;
   }
 
+  const foreignKeys = detail?.foreignKeys ?? [];
+  if (related) {
+    return <CatalogTablePreview key={objectKey(related.object)} profile={profile} object={related.object}
+      initialFilters={related.filters} onClose={() => setRelated(null)} />;
+  }
+
   return (
     <div className="table-preview">
       {/* Toolbar */}
@@ -156,6 +176,8 @@ export function TablePreview({
         />
       </div>
 
+      <CatalogDetails detail={detail} />
+
       {/* Column headers with sort/filter */}
       <div className="table-preview-headers">
         {tableSchema.columns.map((col) => (
@@ -175,7 +197,9 @@ export function TablePreview({
         <div className="table-preview-error">{error}</div>
       )}
       {resultSet && (
-        <ResultGrid result={resultSet} />
+        <ResultGrid result={resultSet} renderRowActions={foreignKeys.length
+          ? (row) => <RelatedRowActions columns={resultSet.columns} row={row} keys={foreignKeys} onOpen={setRelated} />
+          : undefined} />
       )}
 
       {/* Pagination */}

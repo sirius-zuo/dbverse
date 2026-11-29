@@ -3,12 +3,13 @@ import type { ConnectionProfile, ResultSet } from "../../api/types";
 import { classifyStatement } from "../../api/tauri";
 import { postgresExecuteQuery } from "../../api/postgres";
 import { ResultGrid } from "../../components/ResultGrid";
-import { PgTablePreview } from "./PgTablePreview";
+import { CatalogTablePreview } from "../../components/CatalogTablePreview";
+import { objectKey, type ObjectRef } from "../../api/catalog";
 
 interface PostgresWorkspaceProps {
   profile: ConnectionProfile;
   initialPassword?: string;
-  selectedTable?: string | null;
+  selectedTable?: ObjectRef | null;
   onTablePreviewClose(): void;
 }
 
@@ -93,9 +94,10 @@ export function PostgresWorkspace({ profile, initialPassword, selectedTable, onT
       {message ? <div className="error-banner">{message}</div> : null}
       <ResultGrid result={result} />
       {selectedTable && (
-        <PgTablePreview
+        <CatalogTablePreview
+          key={objectKey(selectedTable)}
           profile={profile}
-          tableName={selectedTable}
+          object={selectedTable}
           password={initialPassword}
           onClose={onTablePreviewClose}
         />

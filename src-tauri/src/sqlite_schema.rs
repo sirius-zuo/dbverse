@@ -120,7 +120,7 @@ pub fn get_table_page(connection: &Connection, table_name: &str, offset: usize, 
             let value_ref = row.get_ref(index)?;
             let value = match value_ref {
                 rusqlite::types::ValueRef::Null => Value::Null,
-                rusqlite::types::ValueRef::Integer(v) => Value::Integer(v),
+                rusqlite::types::ValueRef::Integer(v) => Value::integer(v),
                 rusqlite::types::ValueRef::Real(v) => Value::Float(v),
                 rusqlite::types::ValueRef::Text(v) => Value::Text(String::from_utf8_lossy(v).to_string()),
                 rusqlite::types::ValueRef::Blob(v) => Value::Binary(v.to_vec()),
@@ -333,7 +333,7 @@ pub fn sqlite_get_table_page_sorted(
             let value_ref = row.get_ref(index)?;
             let value = match value_ref {
                 rusqlite::types::ValueRef::Null => Value::Null,
-                rusqlite::types::ValueRef::Integer(v) => Value::Integer(v),
+                rusqlite::types::ValueRef::Integer(v) => Value::integer(v),
                 rusqlite::types::ValueRef::Real(v) => Value::Float(v),
                 rusqlite::types::ValueRef::Text(v) => Value::Text(String::from_utf8_lossy(v).to_string()),
                 rusqlite::types::ValueRef::Blob(v) => Value::Binary(v.to_vec()),

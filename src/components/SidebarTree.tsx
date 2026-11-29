@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema, ResultValue } from "../api/types";
+import type { ConnectionProfile, TableSchema, LanceDbDatasetSchema } from "../api/types";
 import {
   sqliteListTables,
   sqliteListViews,
@@ -7,7 +7,8 @@ import {
   sqliteGetTableSchema,
 } from "../api/browse";
 import { listLanceDbDatasets, queryLanceDbDataset } from "../api/lancedb";
-import { postgresExecuteQuery } from "../api/postgres";
+import { listCatalog, objectKey, type ObjectRef } from "../api/catalog";
+import { extractApiError } from "../api/errors";
 import { redisScanKeys } from "../api/redis";
 import { neo4jListLabels, neo4jListRelationshipTypes } from "../api/neo4j";
 
@@ -52,18 +53,6 @@ interface TreeGroup {
   items: Array<{ id: string; name: string }>;
 }
 
-interface PgEntry {
-  id: string;
-  name: string;
-  kind: "table" | "view";
-}
-
-function cellText(cell: ResultValue | undefined): string {
-  if (!cell || cell.type === "null") return "";
-  if ("value" in cell && typeof cell.value === "string") return cell.value;
-  return "";
-}
-
 function loadNeo4jGroup(
   fetcher: () => Promise<string[]>,
   setItems: (items: string[]) => void,
@@ -88,17 +77,6 @@ function loadNeo4jGroup(
     .finally(() => { if (!isCancelled()) setLoading(false); });
 }
 
-function extractPgError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null) {
-    const e = error as Record<string, unknown>;
-    const msg = typeof e.message === "string" ? e.message : "Failed to load tables";
-    const details = typeof e.technicalDetails === "string" ? `: ${e.technicalDetails}` : "";
-    return `${msg}${details}`;
-  }
-  return "Failed to load PostgreSQL tables";
-}
-
 export function SidebarTree({
   profile,
   sessionPassword,
@@ -114,7 +92,7 @@ export function SidebarTree({
   const [datasets, setDatasets] = useState<Array<{ id: string; name: string }>>([]);
   const [datasetsLoading, setDatasetsLoading] = useState(true);
   const [datasetsError, setDatasetsError] = useState<string | null>(null);
-  const [pgEntries, setPgEntries] = useState<PgEntry[]>([]);
+  const [pgEntries, setPgEntries] = useState<ObjectRef[]>([]);
   const [pgLoading, setPgLoading] = useState(true);
   const [pgError, setPgError] = useState<string | null>(null);
 
@@ -233,16 +211,9 @@ export function SidebarTree({
     return () => { cancelled = true; };
   }, [lancedbPath]);
 
-  // Load PostgreSQL tables and views
+  const [objectSearch, setObjectSearch] = useState("");
   useEffect(() => {
     if (!isPg) {
-      setPgEntries([]);
-      setPgLoading(false);
-      setPgError(null);
-      return;
-    }
-    if (sessionPassword === undefined) {
-      // Saved connection opened without a session password — can't browse yet
       setPgEntries([]);
       setPgLoading(false);
       setPgError(null);
@@ -251,32 +222,12 @@ export function SidebarTree({
     let cancelled = false;
     setPgLoading(true);
     setPgError(null);
-    postgresExecuteQuery(
-      profile,
-      sessionPassword || null,
-      "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
-    )
-      .then((result) => {
-        if (cancelled) return;
-        const entries: PgEntry[] = result.rows
-          .map((row) => {
-            const name = cellText(row[0]);
-            const kind = cellText(row[1]) === "VIEW" ? "view" as const : "table" as const;
-            return name ? { id: `${kind}:${name}`, name, kind } : null;
-          })
-          .filter((e): e is PgEntry => e !== null);
-        setPgEntries(entries);
-      })
-      .catch((err) => {
-        if (!cancelled) setPgError(extractPgError(err));
-      })
-      .finally(() => {
-        if (!cancelled) setPgLoading(false);
-      });
+    listCatalog(profile, sessionPassword ?? null)
+      .then((entries) => { if (!cancelled) setPgEntries(entries); })
+      .catch((error) => { if (!cancelled) setPgError(extractApiError(error, "Failed to load database objects")); })
+      .finally(() => { if (!cancelled) setPgLoading(false); });
     return () => { cancelled = true; };
-  // Re-run when profile or session password changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPg, profile.id, sessionPassword]);
+  }, [isPg, profile, sessionPassword]);
 
   // Load Redis keys
   useEffect(() => {
@@ -365,13 +316,31 @@ export function SidebarTree({
   if (isPg && pgError) return <div className="sidebar-tree-error">{pgError}</div>;
   if (isRedis && redisError) return <div className="sidebar-tree-error">{redisError}</div>;
 
-  const pgTables = pgEntries.filter((e) => e.kind === "table");
-  const pgViews = pgEntries.filter((e) => e.kind === "view");
+  const search = objectSearch.trim().toLocaleLowerCase();
+  const matchesSearch = (name: string) => name.toLocaleLowerCase().includes(search);
+  const sqliteMatches = sqliteGroups.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => matchesSearch(item.name)),
+  })).filter((group) => group.items.length > 0);
+  const pgSchemas = new Map<string, ObjectRef[]>();
+  for (const entry of pgEntries) {
+    if (entry.kind === "schema" && matchesSearch(entry.name)) {
+      if (!pgSchemas.has(entry.name)) pgSchemas.set(entry.name, []);
+    } else if (entry.schema && matchesSearch(`${entry.schema}.${entry.name}`)) {
+      const entries = pgSchemas.get(entry.schema) ?? [];
+      entries.push(entry);
+      pgSchemas.set(entry.schema, entries);
+    }
+  }
 
   return (
     <div className="sidebar-tree">
+      {(sqlitePath || isPg) && (
+        <input type="search" className="tree-search" aria-label="Search database objects"
+          placeholder="Search objects" value={objectSearch} onChange={(event) => setObjectSearch(event.target.value)} />
+      )}
       {/* SQLite groups */}
-      {sqliteGroups.map((group) => (
+      {sqliteMatches.map((group) => (
         <TreeGroupItem
           key={group.type}
           group={group}
@@ -391,27 +360,13 @@ export function SidebarTree({
         />
       )}
 
-      {/* PostgreSQL tables */}
-      {isPg && pgTables.length > 0 && (
-        <PgEntryGroup
-          label={`Tables (${pgTables.length})`}
-          entries={pgTables}
-          selectedTable={selectedTable}
-          onEntrySelect={(entry) =>
-            onTableSelect(entry.id, { name: entry.name, columns: [], indexes: [], rowCount: 0 })
-          }
+      {isPg && Array.from(pgSchemas, ([schema, entries]) => (
+        <PgEntryGroup key={schema} label={schema} entries={entries} selectedTable={selectedTable}
+          onEntrySelect={(entry) => onTableSelect(objectKey(entry), {
+            name: entry.name, columns: [], indexes: [], rowCount: 0, object: entry,
+          })}
         />
-      )}
-      {isPg && pgViews.length > 0 && (
-        <PgEntryGroup
-          label={`Views (${pgViews.length})`}
-          entries={pgViews}
-          selectedTable={selectedTable}
-          onEntrySelect={(entry) =>
-            onTableSelect(entry.id, { name: entry.name, columns: [], indexes: [], rowCount: 0 })
-          }
-        />
-      )}
+      ))}
 
       {/* Redis namespace tree */}
       {isRedis && redisTree && redisTree.children.size > 0 && (
@@ -511,19 +466,19 @@ function PgEntryGroup({
   onEntrySelect,
 }: {
   label: string;
-  entries: PgEntry[];
+  entries: ObjectRef[];
   selectedTable: string | null;
-  onEntrySelect(entry: PgEntry): void;
+  onEntrySelect(entry: ObjectRef): void;
 }) {
   return (
     <CollapsibleTreeGroup label={label}>
       {entries.map((entry) => (
         <button
-          key={entry.id}
-          className={`tree-item ${selectedTable === entry.id ? "tree-item-active" : ""}`}
+          key={objectKey(entry)}
+          className={`tree-item ${selectedTable === objectKey(entry) ? "tree-item-active" : ""}`}
           onClick={() => onEntrySelect(entry)}
         >
-          {entry.name}
+          {entry.name}{entry.identity === null ? "" : `(${entry.identity})`}
         </button>
       ))}
     </CollapsibleTreeGroup>
