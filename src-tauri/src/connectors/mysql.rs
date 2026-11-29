@@ -20,6 +20,15 @@ fn fail(error: impl std::fmt::Display) -> RemoteError {
 fn is_query_interrupted(error: &mysql_async::Error) -> bool {
     matches!(error, mysql_async::Error::Server(server) if server.code == 1317)
 }
+
+fn view_definition(rows: mysql_async::Result<Vec<Row>>) -> Result<Option<String>, RemoteError> {
+    match rows {
+        Ok(rows) => Ok(rows.first().and_then(|row| row.get(1))),
+        // SELECT permits browsing a view without granting access to its definition.
+        Err(mysql_async::Error::Server(error)) if error.code == 1142 => Ok(None),
+        Err(error) => Err(fail(error)),
+    }
+}
 fn qi(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
@@ -386,12 +395,11 @@ impl Client {
                 .map_err(fail)?;
             rows.first().and_then(|r| r.get::<String, _>(1))
         } else {
-            let rows: Vec<Row> = self
-                .conn
-                .exec(format!("SHOW CREATE VIEW {}", target(object)?), ())
-                .await
-                .map_err(fail)?;
-            rows.first().and_then(|r| r.get::<String, _>(1))
+            view_definition(
+                self.conn
+                    .exec(format!("SHOW CREATE VIEW {}", target(object)?), ())
+                    .await,
+            )?
         };
         let idx:Vec<Row>=self.conn.exec("SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.statistics WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND INDEX_NAME<>'PRIMARY' GROUP BY INDEX_NAME ORDER BY INDEX_NAME",(schema,&object.name)).await.map_err(fail)?;
         let indexes = idx
@@ -761,12 +769,22 @@ fn snapshot_predicate(
                 .map(|column| column.database_type.to_ascii_lowercase())
                 .ok_or(RemoteError::Conflict)?;
             let collation_sensitive_text = [
-                "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set",
+                "char",
+                "varchar",
+                "tinytext",
+                "text",
+                "mediumtext",
+                "longtext",
+                "enum",
+                "set",
             ]
             .iter()
             .any(|prefix| database_type.starts_with(prefix));
             if collation_sensitive_text {
-                clauses.push(format!("CAST({} AS BINARY) <=> CAST(? AS BINARY)", qi(name)));
+                clauses.push(format!(
+                    "CAST(CONVERT({} USING utf8mb4) AS BINARY) <=> CAST(? AS BINARY)",
+                    qi(name)
+                ));
             } else {
                 clauses.push(format!("{} <=> ?", qi(name)));
             }
@@ -779,6 +797,22 @@ fn snapshot_predicate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_definition_is_optional_when_show_view_is_denied() {
+        let server_error = |code| {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "SHOW CREATE VIEW failed".into(),
+                state: "42000".into(),
+            })
+        };
+        assert_eq!(view_definition(Err(server_error(1142))).unwrap(), None);
+        assert!(matches!(
+            view_definition(Err(server_error(1146))),
+            Err(RemoteError::Failed(_))
+        ));
+    }
     use crate::domain::{DatabaseKind, TlsConfig};
     fn env(name: &str) -> String {
         std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"))
@@ -852,11 +886,14 @@ mod tests {
         client
             .conn
             .query_drop(format!(
-                "CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(40) COLLATE utf8mb4_general_ci NOT NULL) ENGINE=InnoDB"
+                "CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(40) CHARACTER SET latin1 COLLATE latin1_swedish_ci NOT NULL) ENGINE=InnoDB"
             ))
             .await
             .unwrap();
-        let view_sql = format!("CREATE VIEW {} AS SELECT id,label FROM {table}", qi(&view_name));
+        let view_sql = format!(
+            "CREATE VIEW {} AS SELECT id,label FROM {table}",
+            qi(&view_name)
+        );
         client.conn.query_drop(view_sql).await.unwrap();
         let view_detail = client.describe(&view).await.unwrap();
         assert!(view_detail
@@ -866,7 +903,7 @@ mod tests {
 
         client
             .conn
-            .exec_drop(format!("INSERT INTO {table} VALUES (1, 'Before')"), ())
+            .exec_drop(format!("INSERT INTO {table} VALUES (1, ?)"), ("ÉBefore",))
             .await
             .unwrap();
         let object = ObjectRef {
@@ -876,24 +913,56 @@ mod tests {
             kind: ObjectKind::Table,
             identity: None,
         };
-        let mut original = std::collections::BTreeMap::new();
-        original.insert("id".to_owned(), Value::integer(1));
-        original.insert("label".to_owned(), Value::Text("Before".to_owned()));
+        let label: String = client
+            .conn
+            .query_first(format!("SELECT label FROM {table} WHERE id=1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(label, "ÉBefore");
+        let snapshot = |label| {
+            std::collections::BTreeMap::from([
+                ("id".into(), Value::integer(1)),
+                ("label".into(), Value::Text(label)),
+            ])
+        };
+        let initial = RowChange::Update {
+            original: snapshot(label),
+            values: std::collections::BTreeMap::from([("label".into(), Some("ÉAfter".into()))]),
+        };
+        assert_eq!(client.edit_rows(&object, vec![initial]).await.unwrap(), 1);
         client
             .conn
-            .exec_drop(format!("UPDATE {table} SET label='before' WHERE id=1"), ())
+            .exec_drop(
+                format!("UPDATE {table} SET label=? WHERE id=1"),
+                ("éafter",),
+            )
             .await
             .unwrap();
         let mut values = std::collections::BTreeMap::new();
         values.insert("label".to_owned(), Some("After".to_owned()));
         assert!(matches!(
             client
-                .edit_rows(&object, vec![RowChange::Update { original, values }])
+                .edit_rows(
+                    &object,
+                    vec![RowChange::Update {
+                        original: snapshot("ÉAfter".into()),
+                        values
+                    }]
+                )
                 .await,
             Err(RemoteError::Conflict)
         ));
-        client.conn.query_drop(format!("DROP VIEW {}", qi(&view_name))).await.unwrap();
-        client.conn.query_drop(format!("DROP TABLE {table}")).await.unwrap();
+        client
+            .conn
+            .query_drop(format!("DROP VIEW {}", qi(&view_name)))
+            .await
+            .unwrap();
+        client
+            .conn
+            .query_drop(format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
     }
     #[tokio::test]
     #[ignore = "requires DBVERSE_TEST_MYSQL_URL, DBVERSE_TEST_PG_CA and disposable MySQL fixture"]
