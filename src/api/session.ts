@@ -46,3 +46,28 @@ export function stopOperation(session: string, operation: string): Promise<void>
 export function closeSqlSession(session: string): Promise<void> {
   return invoke("close_session", { session });
 }
+
+export type TransactionMode = "auto" | "manual";
+export type TransactionPhase = "idle" | "pending" | "failed" | "unknown";
+export type TransactionAction = "commit" | "rollback";
+
+export interface TransactionState {
+  mode: TransactionMode;
+  phase: TransactionPhase;
+}
+
+export function sessionTransaction(session: string): Promise<TransactionState> {
+  return invoke("session_transaction", { session });
+}
+
+export function tabTransaction(tabId: string): Promise<[string, TransactionState] | null> {
+  return invoke("tab_transaction", { tabId });
+}
+
+export function setTransactionMode(session: string, mode: TransactionMode): Promise<TransactionState> {
+  return invoke("set_transaction_mode", { session, mode });
+}
+
+export function finishTransaction(session: string, action: TransactionAction): Promise<TransactionState> {
+  return invoke("finish_transaction", { session, action });
+}

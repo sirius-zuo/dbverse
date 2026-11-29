@@ -1,11 +1,15 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
 use futures::TryStreamExt;
-use tokio::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -29,6 +33,14 @@ pub(crate) enum SessionError {
     OperationMissing,
     #[error("This database does not have a SQL session.")]
     Unsupported,
+    #[error("Commit or roll back the open transaction first.")]
+    TransactionPending,
+    #[error("The transaction is aborted. Roll it back before continuing.")]
+    TransactionFailed,
+    #[error("The transaction outcome is unknown. The app will not retry it.")]
+    TransactionUnknown,
+    #[error("Transaction command failed: {0}")]
+    Transaction(String),
     #[error("Could not open the connection: {0}")]
     Open(String),
     #[error(transparent)]
@@ -38,16 +50,81 @@ pub(crate) enum SessionError {
 #[derive(Clone, Default)]
 pub(crate) struct SessionStore(Arc<Mutex<HashMap<Uuid, Arc<Session>>>>);
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransactionMode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransactionPhase {
+    #[default]
+    Idle,
+    Pending,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransactionState {
+    mode: TransactionMode,
+    phase: TransactionPhase,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransactionAction {
+    Commit,
+    Rollback,
+}
+
+impl TransactionAction {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
+}
+
+type SharedTransaction = Arc<Mutex<TransactionState>>;
+
 struct Session {
-    _tab_id: Uuid,
-    queue: mpsc::Sender<Work>,
+    tab_id: Uuid,
+    queue: mpsc::Sender<Request>,
     current: Mutex<Option<Arc<Operation>>>,
     interrupt: Interrupt,
+    transaction: SharedTransaction,
+    controlling: AtomicBool,
 }
 
 struct Work {
     operation: Arc<Operation>,
     sql: String,
+}
+
+enum Request {
+    Run(Work),
+    Control(
+        Control,
+        oneshot::Sender<Result<TransactionState, SessionError>>,
+    ),
+}
+
+enum Control {
+    Mode(TransactionMode),
+    Finish(TransactionAction),
+}
+
+struct ControlGuard<'a>(&'a AtomicBool);
+impl Drop for ControlGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 enum Interrupt {
@@ -83,6 +160,8 @@ impl SessionStore {
         password: Option<&str>,
     ) -> Result<Uuid, SessionError> {
         let (queue, inbox) = mpsc::channel(1);
+        let transaction = Arc::new(Mutex::new(TransactionState::default()));
+        let worker_transaction = transaction.clone();
         let interrupt = match &profile.config {
             ConnectionConfig::Sqlite { path } => {
                 let path = path.clone();
@@ -92,7 +171,9 @@ impl SessionStore {
                         .map_err(|error| SessionError::Open(error.to_string()))?
                         .map_err(|error| SessionError::Open(error.to_string()))?;
                 let cancel = connection.get_interrupt_handle();
-                tokio::task::spawn_blocking(move || sqlite_worker(connection, inbox));
+                tokio::task::spawn_blocking(move || {
+                    sqlite_worker(connection, inbox, worker_transaction)
+                });
                 Interrupt::Sqlite(cancel)
             }
             ConnectionConfig::Postgresql { .. } => {
@@ -100,17 +181,19 @@ impl SessionStore {
                     .await
                     .map_err(|error| SessionError::Open(error.to_string()))?;
                 let cancel = driver.cancel_handle(&client);
-                tokio::spawn(postgres_worker(client, driver, inbox));
+                tokio::spawn(postgres_worker(client, driver, inbox, worker_transaction));
                 Interrupt::Postgres(Box::new(cancel))
             }
             _ => return Err(SessionError::Unsupported),
         };
         let id = Uuid::new_v4();
         let session = Session {
-            _tab_id: tab,
+            tab_id: tab,
             queue,
             current: Mutex::new(None),
             interrupt,
+            transaction,
+            controlling: AtomicBool::new(false),
         };
         self.0
             .lock()
@@ -131,16 +214,18 @@ impl SessionStore {
     pub(crate) fn start(&self, session: Uuid, sql: String) -> Result<Uuid, SessionError> {
         let session = self.session(session)?;
         let mut current = session.current.lock().expect("current operation");
-        if current.as_ref().is_some_and(|operation| operation.busy()) {
+        if session.controlling.load(Ordering::Acquire)
+            || current.as_ref().is_some_and(|operation| operation.busy())
+        {
             return Err(SessionError::Busy);
         }
         let operation = Arc::new(Operation::new());
         session
             .queue
-            .try_send(Work {
+            .try_send(Request::Run(Work {
                 operation: operation.clone(),
                 sql,
-            })
+            }))
             .map_err(|_| SessionError::Closed)?;
         let id = operation.id();
         *current = Some(operation);
@@ -180,13 +265,68 @@ impl SessionStore {
         Ok(())
     }
 
-    pub(crate) async fn close(&self, id: Uuid) -> Result<(), SessionError> {
-        let session = self
-            .0
+    pub(crate) fn transaction(&self, id: Uuid) -> Result<TransactionState, SessionError> {
+        Ok(*self.session(id)?.transaction.lock().expect("transaction"))
+    }
+
+    pub(crate) fn transaction_of_tab(&self, tab: Uuid) -> Option<(Uuid, TransactionState)> {
+        self.0
             .lock()
             .expect("session store")
-            .remove(&id)
-            .ok_or(SessionError::Closed)?;
+            .iter()
+            .find(|(_, session)| session.tab_id == tab)
+            .map(|(&id, session)| (id, *session.transaction.lock().expect("transaction")))
+    }
+
+    pub(crate) async fn set_mode(
+        &self,
+        id: Uuid,
+        mode: TransactionMode,
+    ) -> Result<TransactionState, SessionError> {
+        self.control(id, Control::Mode(mode)).await
+    }
+
+    pub(crate) async fn finish_transaction(
+        &self,
+        id: Uuid,
+        action: TransactionAction,
+    ) -> Result<TransactionState, SessionError> {
+        self.control(id, Control::Finish(action)).await
+    }
+
+    async fn control(&self, id: Uuid, control: Control) -> Result<TransactionState, SessionError> {
+        let session = self.session(id)?;
+        let (send, receive) = oneshot::channel();
+        let _guard = {
+            let current = session.current.lock().expect("current operation");
+            if current.as_ref().is_some_and(|operation| operation.busy())
+                || session.controlling.swap(true, Ordering::AcqRel)
+            {
+                return Err(SessionError::Busy);
+            }
+            let guard = ControlGuard(&session.controlling);
+            session
+                .queue
+                .try_send(Request::Control(control, send))
+                .map_err(|_| SessionError::Closed)?;
+            guard
+        };
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    pub(crate) async fn close(&self, id: Uuid) -> Result<(), SessionError> {
+        let session = {
+            let mut sessions = self.0.lock().expect("session store");
+            let session = sessions.get(&id).ok_or(SessionError::Closed)?;
+            if session.controlling.load(Ordering::Acquire) {
+                return Err(SessionError::Busy);
+            }
+            let phase = session.transaction.lock().expect("transaction").phase;
+            if matches!(phase, TransactionPhase::Pending | TransactionPhase::Failed) {
+                return Err(SessionError::TransactionPending);
+            }
+            sessions.remove(&id).ok_or(SessionError::Closed)?
+        };
         let operation = session.current.lock().expect("current operation").take();
         if let Some(operation) = operation {
             session.stop(&operation).await;
@@ -226,6 +366,8 @@ enum QueryError {
     Cancelled,
     #[error("Enter one SQL statement to run.")]
     ExpectedStatement,
+    #[error(transparent)]
+    Transaction(#[from] SessionError),
 }
 
 fn finish(operation: &Operation, result: Result<Option<u64>, QueryError>, may_write: bool) {
@@ -246,7 +388,7 @@ fn finish(operation: &Operation, result: Result<Option<u64>, QueryError>, may_wr
                 {
                     OperationState::Cancelled
                 }
-                QueryError::Postgres(error) if may_write && error.is_closed() => {
+                QueryError::Postgres(error) if may_write && pg_connection_lost(error) => {
                     OperationState::Unknown
                 }
                 _ => OperationState::Failed,
@@ -263,11 +405,117 @@ fn finish(operation: &Operation, result: Result<Option<u64>, QueryError>, may_wr
     }
 }
 
-fn sqlite_worker(connection: rusqlite::Connection, mut inbox: mpsc::Receiver<Work>) {
-    while let Some(work) = inbox.blocking_recv() {
-        let result = run_sqlite(&connection, &work);
-        finish(&work.operation, result, false);
+fn pg_connection_lost(error: &tokio_postgres::Error) -> bool {
+    error.is_closed()
+        || error
+            .code()
+            .is_some_and(|code| code.code().starts_with("08"))
+        || error
+            .as_db_error()
+            .is_some_and(|error| matches!(error.severity(), "FATAL" | "PANIC"))
+}
+
+fn sqlite_worker(
+    connection: rusqlite::Connection,
+    mut inbox: mpsc::Receiver<Request>,
+    tx: SharedTransaction,
+) {
+    while let Some(message) = inbox.blocking_recv() {
+        match message {
+            Request::Run(work) => {
+                let result = run_sqlite_transaction(&connection, &work, &tx);
+                set_phase(&tx, sqlite_phase(&connection));
+                finish(&work.operation, result, false);
+            }
+            Request::Control(control, reply) => {
+                let decision = transaction_command(&tx, control);
+                let result = decision.and_then(|action| {
+                    if let Some(action) = action {
+                        let outcome = connection.execute_batch(action.sql());
+                        set_phase(&tx, sqlite_phase(&connection));
+                        outcome.map_err(|error| SessionError::Transaction(error.to_string()))?;
+                    }
+                    Ok(*tx.lock().expect("transaction"))
+                });
+                let _ = reply.send(result);
+            }
+        }
     }
+}
+
+fn sqlite_phase(connection: &rusqlite::Connection) -> TransactionPhase {
+    if connection.is_autocommit() {
+        TransactionPhase::Idle
+    } else {
+        TransactionPhase::Pending
+    }
+}
+
+fn set_phase(transaction: &SharedTransaction, phase: TransactionPhase) {
+    transaction.lock().expect("transaction").phase = phase;
+}
+
+fn transaction_command(
+    transaction: &SharedTransaction,
+    control: Control,
+) -> Result<Option<TransactionAction>, SessionError> {
+    let mut tx = transaction.lock().expect("transaction");
+    match control {
+        Control::Mode(mode) => {
+            if tx.mode != mode && tx.phase != TransactionPhase::Idle {
+                return Err(SessionError::TransactionPending);
+            }
+            tx.mode = mode;
+            Ok(None)
+        }
+        Control::Finish(action) => match tx.phase {
+            TransactionPhase::Idle => Ok(None),
+            TransactionPhase::Unknown => Err(SessionError::TransactionUnknown),
+            TransactionPhase::Failed if action == TransactionAction::Commit => {
+                Err(SessionError::TransactionFailed)
+            }
+            _ => Ok(Some(action)),
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExplicitTransaction {
+    Begin,
+    Commit(bool),
+    Rollback(Option<bool>),
+}
+
+fn explicit_transaction(sql: &str) -> Option<ExplicitTransaction> {
+    use sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
+
+    let statements = Parser::parse_sql(&GenericDialect, sql).ok()?;
+    match statements.as_slice() {
+        [Statement::StartTransaction { .. }] => Some(ExplicitTransaction::Begin),
+        [Statement::Commit { chain, .. }] => Some(ExplicitTransaction::Commit(*chain)),
+        [Statement::Rollback { chain, savepoint }] => Some(ExplicitTransaction::Rollback(
+            savepoint.is_none().then_some(*chain),
+        )),
+        _ => None,
+    }
+}
+
+fn run_sqlite_transaction(
+    connection: &rusqlite::Connection,
+    work: &Work,
+    tx: &SharedTransaction,
+) -> Result<Option<u64>, QueryError> {
+    if work.operation.cancellation_requested() {
+        return Err(QueryError::Cancelled);
+    }
+    if connection.is_autocommit()
+        && tx.lock().expect("transaction").mode == TransactionMode::Manual
+        && explicit_transaction(&work.sql).is_none()
+    {
+        connection.execute_batch("BEGIN")?;
+        set_phase(tx, TransactionPhase::Pending);
+    }
+    run_sqlite(connection, work)
 }
 
 fn run_sqlite(connection: &rusqlite::Connection, work: &Work) -> Result<Option<u64>, QueryError> {
@@ -317,13 +565,124 @@ fn run_sqlite(connection: &rusqlite::Connection, work: &Work) -> Result<Option<u
 async fn postgres_worker(
     client: tokio_postgres::Client,
     _driver: PostgresDriver,
-    mut inbox: mpsc::Receiver<Work>,
+    mut inbox: mpsc::Receiver<Request>,
+    tx: SharedTransaction,
 ) {
-    while let Some(work) = inbox.recv().await {
-        let may_write = classify_sql(&work.sql).safety != StatementSafety::ReadOnly;
-        let result = run_postgres(&client, &work, may_write).await;
-        finish(&work.operation, result, may_write);
+    while let Some(message) = inbox.recv().await {
+        match message {
+            Request::Run(work) => run_postgres_transaction(&client, work, &tx).await,
+            Request::Control(control, reply) => {
+                let result = match transaction_command(&tx, control) {
+                    Ok(Some(action)) => postgres_finish(&client, &tx, action).await,
+                    Ok(None) => Ok(*tx.lock().expect("transaction")),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
+            }
+        }
     }
+}
+
+async fn postgres_finish(
+    client: &tokio_postgres::Client,
+    tx: &SharedTransaction,
+    action: TransactionAction,
+) -> Result<TransactionState, SessionError> {
+    match client.batch_execute(action.sql()).await {
+        Ok(()) => {
+            set_phase(tx, TransactionPhase::Idle);
+            Ok(*tx.lock().expect("transaction"))
+        }
+        Err(error) if pg_connection_lost(&error) => {
+            set_phase(tx, TransactionPhase::Unknown);
+            Err(SessionError::TransactionUnknown)
+        }
+        Err(error) => {
+            // A server error at COMMIT has a definitive outcome. PostgreSQL ends
+            // that transaction, for example when a deferred constraint fails.
+            if action == TransactionAction::Commit {
+                set_phase(tx, TransactionPhase::Idle);
+            }
+            Err(SessionError::Transaction(
+                error
+                    .as_db_error()
+                    .map(|error| error.message().into())
+                    .unwrap_or_else(|| error.to_string()),
+            ))
+        }
+    }
+}
+
+async fn run_postgres_transaction(
+    client: &tokio_postgres::Client,
+    work: Work,
+    tx: &SharedTransaction,
+) {
+    let may_write = classify_sql(&work.sql).safety != StatementSafety::ReadOnly;
+    let current = *tx.lock().expect("transaction");
+    let explicit = explicit_transaction(&work.sql);
+    if current.phase == TransactionPhase::Unknown
+        || (current.phase == TransactionPhase::Failed
+            && matches!(explicit, Some(ExplicitTransaction::Commit(_))))
+    {
+        let error = if current.phase == TransactionPhase::Unknown {
+            SessionError::TransactionUnknown
+        } else {
+            SessionError::TransactionFailed
+        };
+        if current.phase == TransactionPhase::Unknown {
+            work.operation
+                .finish(OperationState::Unknown, None, Some(error.to_string()));
+        } else {
+            finish(&work.operation, Err(error.into()), may_write);
+        }
+        return;
+    }
+    if work.operation.cancellation_requested() {
+        finish(&work.operation, Err(QueryError::Cancelled), may_write);
+        return;
+    }
+    if current.mode == TransactionMode::Manual
+        && current.phase == TransactionPhase::Idle
+        && explicit.is_none()
+    {
+        if let Err(error) = client.batch_execute("BEGIN").await {
+            finish(&work.operation, Err(error.into()), false);
+            return;
+        }
+        set_phase(tx, TransactionPhase::Pending);
+    }
+    let result = run_postgres(client, &work, may_write).await;
+    let current = tx.lock().expect("transaction").phase;
+    match (&result, explicit) {
+        (Ok(_), Some(ExplicitTransaction::Begin | ExplicitTransaction::Rollback(None))) => {
+            set_phase(tx, TransactionPhase::Pending)
+        }
+        (
+            Ok(_),
+            Some(ExplicitTransaction::Commit(chain) | ExplicitTransaction::Rollback(Some(chain))),
+        ) => set_phase(
+            tx,
+            if chain {
+                TransactionPhase::Pending
+            } else {
+                TransactionPhase::Idle
+            },
+        ),
+        (Err(QueryError::Postgres(error)), _)
+            if pg_connection_lost(error) && current != TransactionPhase::Idle =>
+        {
+            set_phase(tx, TransactionPhase::Unknown)
+        }
+        (Err(QueryError::Postgres(_)), Some(ExplicitTransaction::Commit(_))) => {
+            set_phase(tx, TransactionPhase::Idle)
+        }
+        (Err(QueryError::Postgres(_)), _) if current == TransactionPhase::Pending => {
+            set_phase(tx, TransactionPhase::Failed)
+        }
+        _ => {}
+    }
+    finish(&work.operation, result, may_write);
 }
 
 async fn run_postgres(
@@ -370,6 +729,177 @@ mod tests {
     const SQLITE_SLOW: &str = "WITH RECURSIVE n(x) AS (
         VALUES (1) UNION ALL SELECT x+1 FROM n WHERE x<1000000000
     ) SELECT sum(x) FROM n";
+
+    async fn exercise_transactions(profile: &ConnectionProfile, password: Option<&str>) {
+        let store = SessionStore::default();
+        let writer = store.open(profile, Uuid::new_v4(), password).await.unwrap();
+        let reader = store.open(profile, Uuid::new_v4(), password).await.unwrap();
+        let table = format!("txn_{}", Uuid::new_v4().simple());
+        let run = |id, sql| store.start(id, sql).unwrap();
+        let create = run(writer, format!("CREATE TABLE {table}(value integer)"));
+        assert_eq!(
+            terminal(&store, writer, create).await.state,
+            OperationState::Completed
+        );
+        store
+            .set_mode(writer, TransactionMode::Manual)
+            .await
+            .unwrap();
+        let insert = run(writer, format!("INSERT INTO {table} VALUES (7)"));
+        assert_eq!(
+            terminal(&store, writer, insert).await.state,
+            OperationState::Completed
+        );
+        assert_eq!(
+            store.transaction(writer).unwrap().phase,
+            TransactionPhase::Pending
+        );
+        assert!(store.set_mode(writer, TransactionMode::Auto).await.is_err());
+        assert!(store.close(writer).await.is_err());
+
+        async fn count(store: &SessionStore, id: Uuid, table: &str) -> crate::result_model::Value {
+            let query = store
+                .start(id, format!("SELECT count(*) FROM {table}"))
+                .unwrap();
+            let result = terminal(store, id, query).await.result_id.unwrap();
+            store.read_page(id, result, 0, 1).unwrap().result.rows[0][0].clone()
+        }
+        use crate::result_model::Value;
+        assert_eq!(count(&store, reader, &table).await, Value::Integer(0));
+        assert_eq!(count(&store, writer, &table).await, Value::Integer(1));
+        store
+            .finish_transaction(writer, TransactionAction::Commit)
+            .await
+            .unwrap();
+        assert_eq!(count(&store, reader, &table).await, Value::Integer(1));
+
+        let insert = run(writer, format!("INSERT INTO {table} VALUES (8)"));
+        terminal(&store, writer, insert).await;
+        store
+            .finish_transaction(writer, TransactionAction::Rollback)
+            .await
+            .unwrap();
+        assert_eq!(count(&store, reader, &table).await, Value::Integer(1));
+        let drop = run(reader, format!("DROP TABLE {table}"));
+        terminal(&store, reader, drop).await;
+        store.close(writer).await.unwrap();
+        store.close(reader).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_transaction_sqlite() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = fixture(
+            DatabaseKind::Sqlite,
+            ConnectionConfig::Sqlite {
+                path: directory
+                    .path()
+                    .join("transaction.db")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        );
+        exercise_transactions(&profile, None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL fixture"]
+    async fn session_transaction_pg() {
+        let config = required_env("DBVERSE_TEST_PG_URL")
+            .parse::<tokio_postgres::Config>()
+            .unwrap();
+        let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+            panic!("TCP fixture required");
+        };
+        let profile = fixture(
+            DatabaseKind::Postgresql,
+            ConnectionConfig::Postgresql {
+                host: host.clone(),
+                port: config.get_ports()[0],
+                database: config.get_dbname().unwrap().into(),
+                username: config.get_user().unwrap().into(),
+                ssl_mode: PostgresSslMode::Require,
+                tls_root_certificate: None,
+            },
+        );
+        let password = config
+            .get_password()
+            .map(|bytes| std::str::from_utf8(bytes).unwrap());
+        exercise_transactions(&profile, password).await;
+
+        let store = SessionStore::default();
+        let session = store
+            .open(&profile, Uuid::new_v4(), password)
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TEMP TABLE deferred_fixture(x integer)",
+            "CREATE FUNCTION pg_temp.defer_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_sleep(20); RETURN NEW; END $$",
+            "CREATE CONSTRAINT TRIGGER deferred_fixture AFTER INSERT ON deferred_fixture
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.defer_fixture()",
+        ] {
+            let op = store.start(session, sql.into()).unwrap();
+            assert_eq!(terminal(&store, session, op).await.state, OperationState::Completed);
+        }
+        let op = store
+            .start(session, "SELECT pg_backend_pid()".into())
+            .unwrap();
+        let result = terminal(&store, session, op).await.result_id.unwrap();
+        let page = store.read_page(session, result, 0, 1).unwrap();
+        let crate::result_model::Value::Integer(pid) = page.result.rows[0][0] else {
+            panic!("PostgreSQL backend pid expected");
+        };
+        let pid = i32::try_from(pid).unwrap();
+        store
+            .set_mode(session, TransactionMode::Manual)
+            .await
+            .unwrap();
+        let op = store
+            .start(session, "INSERT INTO deferred_fixture VALUES (1)".into())
+            .unwrap();
+        assert_eq!(
+            terminal(&store, session, op).await.state,
+            OperationState::Completed
+        );
+        let committing = store.clone();
+        let commit = tokio::spawn(async move {
+            committing
+                .finish_transaction(session, TransactionAction::Commit)
+                .await
+        });
+        let (control, _driver) = open_postgres(&profile, password, None).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let row = control.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND query='COMMIT' AND wait_event='PgSleep')",
+                    &[&pid],
+                ).await.unwrap();
+                if row.get::<_, bool>(0) { break; }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("commit reached the deferred trigger");
+        control
+            .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap();
+        let outcome = commit.await.unwrap();
+        assert!(
+            matches!(outcome, Err(SessionError::TransactionUnknown)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.transaction(session).unwrap().phase,
+            TransactionPhase::Unknown
+        );
+        assert!(matches!(
+            store
+                .finish_transaction(session, TransactionAction::Commit)
+                .await,
+            Err(SessionError::TransactionUnknown)
+        ));
+        store.close(session).await.unwrap();
+    }
 
     fn fixture(kind: DatabaseKind, config: ConnectionConfig) -> ConnectionProfile {
         ConnectionProfile {

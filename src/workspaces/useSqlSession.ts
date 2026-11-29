@@ -3,7 +3,8 @@ import { extractApiError } from "../api/errors";
 import { recordExecutedQuery } from "../api/queryLibrary";
 import {
   closeSqlSession, isTerminal, openSqlSession, pollOperation, readPage, startSql, stopOperation,
-  type OperationStatus, type ResultPage,
+  finishTransaction, sessionTransaction, setTransactionMode,
+  type OperationStatus, type ResultPage, type TransactionAction, type TransactionMode, type TransactionState,
 } from "../api/session";
 import { classifyStatement } from "../api/tauri";
 import type { ConnectionProfile } from "../api/types";
@@ -28,6 +29,7 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
   const [status, setStatus] = useState<OperationStatus | null>(null);
   const [page, setPage] = useState<ResultPage | null>(null);
   const [offset, setOffset] = useState(0);
+  const [transaction, setTransaction] = useState<TransactionState>({ mode: "auto", phase: "idle" });
 
   useEffect(() => {
     const version = ++generation.current;
@@ -39,6 +41,7 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
     setSession(null);
     setStatus(null);
     setPage(null);
+    setTransaction({ mode: "auto", phase: "idle" });
     setError(null);
     openSqlSession(profile, tabId, password ?? null).then((sessionId) => {
       if (version !== generation.current) {
@@ -69,6 +72,9 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
         if (cancelled) return;
         setStatus(report);
         if (isTerminal(report.state)) {
+          void sessionTransaction(run.session).then((state) => {
+            if (!cancelled) setTransaction(state);
+          }).catch(() => {});
           setWorking(false);
           submitting.current = false;
           void recordExecutedQuery(run.profileId, run.sql, report.state === "completed").catch(() => {});
@@ -139,11 +145,37 @@ export function useSqlSession(profile: ConnectionProfile, tabId: string, passwor
     }
   }
 
+  async function updateTransaction(update: (session: string) => Promise<TransactionState>) {
+    if (!session || submitting.current) return;
+    const version = generation.current;
+    submitting.current = true;
+    setWorking(true);
+    setError(null);
+    try {
+      const state = await update(session);
+      if (version === generation.current) setTransaction(state);
+    } catch (failure) {
+      if (version === generation.current) {
+        setError(extractApiError(failure, "Could not update the transaction."));
+        const state = await sessionTransaction(session).catch(() => null);
+        if (state && version === generation.current) setTransaction(state);
+      }
+    } finally {
+      if (version === generation.current) {
+        submitting.current = false;
+        setWorking(false);
+      }
+    }
+  }
+
   const next = page && status && (page.nextOffset ?? (
     status.fetchedRows > page.start + page.result.rows.length ? page.start + page.result.rows.length : null
   ));
   return {
     session, opening, working, active: !!active, error, status, page, run, stop,
+    transaction,
+    setMode: (mode: TransactionMode) => updateTransaction((id) => setTransactionMode(id, mode)),
+    finish: (action: TransactionAction) => updateTransaction((id) => finishTransaction(id, action)),
     hasPrevious: offset > 0,
     hasNext: next != null,
     previous: () => setOffset((offset) => Math.max(0, offset - PAGE_SIZE)),

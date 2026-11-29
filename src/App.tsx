@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { extractApiError } from "./api/errors";
+import { closeSqlSession, finishTransaction, tabTransaction, type TransactionAction, type TransactionState } from "./api/session";
 import { appVersion } from "./api/tauri";
 import { listConnections, saveConnection, deleteConnection } from "./api/profiles";
 import type { ConnectionProfile, DatabaseKind, Tab, LanceDbDatasetSchema, TableSchema } from "./api/types";
@@ -24,6 +25,11 @@ export function App() {
     error?: string;
   } | null>(null);
   const [selections, setSelections] = useState<Record<string, WorkspaceSelection>>({});
+  const [pendingClose, setPendingClose] = useState<{
+    tabId: string; sessionId: string; state: TransactionState;
+  } | null>(null);
+  const [closing, setClosing] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
 
   useEffect(() => {
     void appVersion().then(setVersion).catch(() => setVersion("unknown"));
@@ -73,7 +79,7 @@ export function App() {
     setActiveTabId(tab.id);
   }
 
-  function closeTab(id: string) {
+  function removeTab(id: string) {
     const tab = tabs.find((tab) => tab.id === id);
     if (tab?.type === "workspace" && tab.profile.ssh) {
       void configureSsh(tab.profile.id, null).catch(() => {});
@@ -88,6 +94,48 @@ export function App() {
       });
       return next;
     });
+  }
+
+  async function closeTab(id: string) {
+    const tab = tabs.find((tab) => tab.id === id);
+    const isSqlTab = tab?.type === "workspace" && ["sqlite", "postgresql"].includes(tab.profile.kind);
+    if (!isSqlTab) {
+      removeTab(id);
+      return;
+    }
+    setCloseError(null);
+    try {
+      const transaction = await tabTransaction(id);
+      if (transaction) {
+        const [sessionId, state] = transaction;
+        if (state.phase !== "idle") {
+          setPendingClose({ tabId: id, sessionId, state });
+          return;
+        }
+        await closeSqlSession(sessionId);
+      }
+      removeTab(id);
+    } catch (error) {
+      setCloseError(extractApiError(error, "Could not close the tab."));
+    }
+  }
+
+  async function resolveClose(action?: TransactionAction) {
+    if (!pendingClose || closing) return;
+    setClosing(true);
+    setCloseError(null);
+    try {
+      if (action) await finishTransaction(pendingClose.sessionId, action);
+      await closeSqlSession(pendingClose.sessionId);
+      removeTab(pendingClose.tabId);
+      setPendingClose(null);
+    } catch (error) {
+      setCloseError(extractApiError(error, "Could not resolve the transaction."));
+      const updated = await tabTransaction(pendingClose.tabId).catch(() => null);
+      if (updated) setPendingClose({ ...pendingClose, state: updated[1] });
+    } finally {
+      setClosing(false);
+    }
   }
 
   function handleNew() {
@@ -158,7 +206,10 @@ export function App() {
 
   async function handleConnectEdit(tabId: string, updatedProfile: ConnectionProfile, sshPassword?: string) {
     const open = tabs.find((tab) => tab.type === "workspace" && tab.profile.id === updatedProfile.id);
-    if (open && (sshPassword || !updatedProfile.ssh)) {
+    const openTransaction = open?.type === "workspace" && ["sqlite", "postgresql"].includes(open.profile.kind)
+      ? await tabTransaction(open.id).catch(() => null) : null;
+    const updateOpenWorkspace = !openTransaction || openTransaction[1].phase === "idle";
+    if (open && updateOpenWorkspace && (sshPassword || (open.type === "workspace" && open.profile.ssh && !updatedProfile.ssh))) {
       await configureSsh(updatedProfile.id, updatedProfile.ssh ? sshPassword ?? null : null);
     }
     const updated = await saveConnection(updatedProfile).catch(() => savedProfiles);
@@ -168,7 +219,7 @@ export function App() {
       prev
         .filter((t) => t.id !== tabId)
         .map((t) =>
-          t.type === "workspace" && t.profile.id === updatedProfile.id
+          updateOpenWorkspace && t.type === "workspace" && t.profile.id === updatedProfile.id
             ? { ...t, profile: updatedProfile }
             : t
         )
@@ -299,6 +350,24 @@ export function App() {
           onCancel={() => setPendingOpenPg(null)}
         />
       )}
+      {pendingClose && (
+        <div className="modal-overlay">
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Close SQL tab">
+            <h3>{pendingClose.state.phase === "unknown" ? "Transaction outcome unknown" : "Close SQL tab"}</h3>
+            {pendingClose.state.phase === "unknown"
+              ? <p>The server did not confirm the transaction outcome.</p>
+              : <p>Resolve the open transaction before closing this tab.</p>}
+            {closeError && <p role="alert">{closeError}</p>}
+            <div className="modal-actions">
+              {pendingClose.state.phase === "pending" && <button disabled={closing} onClick={() => void resolveClose("commit")}>Commit</button>}
+              {["pending", "failed"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose("rollback")}>Roll Back</button>}
+              {["idle", "unknown"].includes(pendingClose.state.phase) && <button disabled={closing} onClick={() => void resolveClose()}>Close tab</button>}
+              <button disabled={closing} onClick={() => { setPendingClose(null); setCloseError(null); }}>Stay</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!pendingClose && closeError && <div className="error-banner" role="alert">{closeError}</div>}
       <WorkspaceArea
         tabs={tabs}
         activeTabId={activeTabId}

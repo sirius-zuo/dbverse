@@ -147,6 +147,8 @@ SQLite, PostgreSQL, and Neo4j retain the editor and latest result while you swit
 
 SQLite and PostgreSQL use one SQL session per open tab. Use **Stop** to request database-side cancellation or **More** to read the next page of the original query result. The result status shows elapsed time and the number of rows fetched or affected.
 
+Choose **Manual** transaction mode to run successive statements in one transaction. Use **Commit** or **Roll Back** when ready. Closing a tab with a pending transaction offers both actions and the option to stay in the tab.
+
 ## Extending dbverse
 
 Adding a new database requires two things:

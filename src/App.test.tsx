@@ -1,11 +1,11 @@
 import "@testing-library/jest-dom";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { listConnections } from "./api/profiles";
-import { pollOperation, readPage, startSql, type OperationStatus } from "./api/session";
+import { finishTransaction, pollOperation, readPage, startSql, tabTransaction, type OperationStatus } from "./api/session";
 import type { ConnectionProfile } from "./api/types";
 
 vi.mock("./api/tauri", () => ({
@@ -24,6 +24,9 @@ vi.mock("./api/session", async (original) => ({
   pollOperation: vi.fn(),
   readPage: vi.fn(),
   closeSqlSession: vi.fn().mockResolvedValue(undefined),
+  tabTransaction: vi.fn().mockResolvedValue(null),
+  sessionTransaction: vi.fn().mockResolvedValue({ mode: "auto", phase: "idle" }),
+  finishTransaction: vi.fn().mockResolvedValue({ mode: "manual", phase: "idle" }),
 }));
 
 describe("App", () => {
@@ -83,4 +86,34 @@ describe("App", () => {
     await user.click(screen.getByRole("button", { name: "First", exact: true }));
     expect(getEditor().state.doc.toString()).not.toBe("select 'first'");
   });
+
+  it.each([["Commit", "commit"], ["Roll Back", "rollback"]] as const)(
+    "offers Stay and %s before closing a pending session",
+    async (label, action) => {
+      vi.mocked(finishTransaction).mockClear();
+      const profile: ConnectionProfile = {
+        id: "manual", kind: "sqlite", displayName: "Pending changes",
+        config: { kind: "sqlite", path: "/tmp/manual.db" }, secretRefs: [], lastUsedAt: null,
+      };
+      vi.mocked(listConnections).mockResolvedValueOnce([profile]);
+      vi.mocked(tabTransaction).mockResolvedValueOnce(["session", { mode: "manual", phase: "pending" }])
+        .mockResolvedValueOnce(["session", { mode: "manual", phase: "pending" }]);
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(screen.getByText("SQLite"));
+      await user.click(screen.getByRole("button", { name: "Open..." }));
+      await user.click(await screen.findByRole("button", { name: "Pending changes", exact: true }));
+      const close = () => screen.getByRole("button", { name: "Close Pending changes" });
+      await user.click(close());
+      const first = await screen.findByRole("dialog", { name: "Close SQL tab" });
+      await user.click(within(first).getByRole("button", { name: "Stay" }));
+      expect(close()).toBeInTheDocument();
+      expect(finishTransaction).not.toHaveBeenCalled();
+      await user.click(close());
+      const second = await screen.findByRole("dialog", { name: "Close SQL tab" });
+      await user.click(within(second).getByRole("button", { name: label }));
+      expect(finishTransaction).toHaveBeenCalledWith("session", action);
+      expect(screen.queryByRole("button", { name: "Close Pending changes" })).not.toBeInTheDocument();
+    },
+  );
 });

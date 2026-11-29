@@ -238,6 +238,40 @@ async fn close_session(
     store.close(session).await.map_err(session_error)
 }
 
+#[tauri::command]
+fn session_transaction(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+) -> Result<session::TransactionState, AppRuntimeError> {
+    store.transaction(session).map_err(session_error)
+}
+
+#[tauri::command]
+fn tab_transaction(
+    store: tauri::State<'_, session::SessionStore>,
+    tab_id: uuid::Uuid,
+) -> Option<(uuid::Uuid, session::TransactionState)> {
+    store.transaction_of_tab(tab_id)
+}
+
+#[tauri::command]
+async fn set_transaction_mode(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    mode: session::TransactionMode,
+) -> Result<session::TransactionState, AppRuntimeError> {
+    store.set_mode(session, mode).await.map_err(session_error)
+}
+
+#[tauri::command]
+async fn finish_transaction(
+    store: tauri::State<'_, session::SessionStore>,
+    session: uuid::Uuid,
+    action: session::TransactionAction,
+) -> Result<session::TransactionState, AppRuntimeError> {
+    store.finish_transaction(session, action).await.map_err(session_error)
+}
+
 async fn with_query_library<T: Send + 'static>(
     app: tauri::AppHandle,
     query: impl FnOnce(query_library::Library) -> Result<T, query_library::LibraryError> + Send + 'static,
@@ -698,6 +732,10 @@ pub fn run() {
             read_page,
             stop_operation,
             close_session,
+            session_transaction,
+            tab_transaction,
+            set_transaction_mode,
+            finish_transaction,
             query_library,
             record_executed_query,
             save_named_query,

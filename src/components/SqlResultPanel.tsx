@@ -15,6 +15,24 @@ export function SqlResultPanel({ query }: { query: ReturnType<typeof useSqlSessi
   const { error, status, page } = query;
   return (
     <>
+      {query.session && (
+        <div className="table-preview-toolbar">
+          <label>
+            Transaction mode
+            <select value={query.transaction.mode} disabled={query.working || query.transaction.phase !== "idle"}
+              onChange={(event) => void query.setMode(event.target.value === "manual" ? "manual" : "auto")}>
+              <option value="auto">Autocommit</option>
+              <option value="manual">Manual</option>
+            </select>
+          </label>
+          <button disabled={query.working || query.transaction.phase !== "pending"} onClick={() => void query.finish("commit")}>Commit</button>
+          <button disabled={query.working || !["pending", "failed"].includes(query.transaction.phase)}
+            onClick={() => void query.finish("rollback")}>Roll Back</button>
+          {query.transaction.phase === "pending" && <span>Transaction in progress</span>}
+          {query.transaction.phase === "failed" && <span>Transaction aborted. Roll back to continue.</span>}
+          {query.transaction.phase === "unknown" && <span>Transaction outcome unknown</span>}
+        </div>
+      )}
       {error && <div className="error-banner" role="alert">{error}</div>}
       {status && (
         <div className="sql-result-status" role="status">
